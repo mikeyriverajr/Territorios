@@ -1,17 +1,37 @@
-const CACHE_NAME = 'terrimap-pwa-v2';
+const CACHE_NAME = 'terrimap-pwa-v3';
 const TILE_CACHE_NAME = 'territorios-map-tiles-v1';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(['./', './index.html', './manifest.json', './terrimap-icon.svg']);
+      return cache.addAll([
+        './',
+        './index.html',
+        './manifest.json',
+        './terrimap-icon.svg',
+        './apple-touch-icon.png',
+        './icon-192.png',
+        './icon-512.png',
+        './icon-maskable-512.png',
+      ]);
     })
   );
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== CACHE_NAME && key !== TILE_CACHE_NAME)
+            .map((key) => caches.delete(key))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
 });
 
 self.addEventListener('fetch', (event) => {

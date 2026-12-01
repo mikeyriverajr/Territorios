@@ -9,7 +9,8 @@ export const TerriMapLogo: React.FC<TerriMapLogoProps> = ({
   className = 'w-9 h-9',
   ariaLabel = 'TerriMap',
 }) => {
-  const gradId = useId();
+  const rawId = useId();
+  const gradId = `terrimap-bg-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <svg

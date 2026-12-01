@@ -206,7 +206,7 @@ export async function triggerBrowserNotification(
       if (reg) {
         await reg.showNotification(title, {
           body,
-          icon: './terrimap-icon.svg',
+          icon: './icon-192.png',
           vibrate: [200, 100, 200],
         } as NotificationOptions);
         return true;
