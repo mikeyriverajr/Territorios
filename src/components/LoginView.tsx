@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, LogIn } from 'lucide-react';
+import { Calendar, Lock, LogIn } from 'lucide-react';
 import { ConductorUser } from '../types/territory';
 import { TerriMapLogo } from './TerriMapLogo';
 
@@ -11,6 +11,7 @@ interface LoginViewProps {
     role: 'admin' | 'conductor',
     conductor?: ConductorUser
   ) => void;
+  onOpenWeeklySchedule?: () => void;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -18,6 +19,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   adminPin,
   conductors,
   onLoginSuccess,
+  onOpenWeeklySchedule,
 }) => {
   const [selectedUserId, setSelectedUserId] = useState<string>(
     conductors[0]?.id || 'admin'
@@ -32,15 +34,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
         : conductors[0].id
       : 'admin';
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanPin = pin.trim();
+  const attemptLogin = (rawPin: string, showError: boolean) => {
+    const cleanPin = rawPin.trim();
+    if (!cleanPin) {
+      if (showError) setErrorMsg('Ingrese su PIN de acceso.');
+      return;
+    }
 
     if (effectiveSelectedId === 'admin') {
-      if (cleanPin === adminPin) {
+      if (adminPin && cleanPin === adminPin) {
         setErrorMsg('');
         onLoginSuccess('admin');
-      } else {
+      } else if (showError) {
         setErrorMsg('PIN de Administrador incorrecto.');
       }
       return;
@@ -48,21 +53,26 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     const conductor = conductors.find((c) => c.id === effectiveSelectedId);
     if (!conductor) {
-      setErrorMsg('Seleccione un usuario válido.');
+      if (showError) setErrorMsg('Seleccione un usuario válido.');
       return;
     }
 
-    if (cleanPin === conductor.pin) {
+    if (conductor.pin && cleanPin === conductor.pin) {
       setErrorMsg('');
       onLoginSuccess('conductor', conductor);
-    } else {
+    } else if (showError) {
       setErrorMsg(`PIN incorrecto para ${conductor.name}.`);
     }
   };
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    attemptLogin(pin, true);
+  };
+
   return (
     <div className="min-h-[calc(100vh-64px)] flex items-center justify-center px-4 py-8 bg-slate-100">
-      <div className="max-w-md w-full space-y-5">
+      <div className="max-w-md w-full space-y-4">
         <form
           onSubmit={handleSubmit}
           className="bg-white rounded-3xl border-2 border-slate-200 shadow-xl p-6 sm:p-8 space-y-5"
@@ -93,6 +103,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               value={effectiveSelectedId}
               onChange={(e) => {
                 setSelectedUserId(e.target.value);
+                setPin('');
                 setErrorMsg('');
               }}
               className="w-full px-4 py-3.5 rounded-xl border-2 border-slate-300 bg-slate-50 focus:bg-white focus:border-blue-700 focus:outline-none font-extrabold text-base text-slate-900 cursor-pointer"
@@ -109,7 +120,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </select>
           </div>
 
-          {/* Campo de PIN */}
+          {/* Campo de PIN visible con ingreso automático al coincidir */}
           <div>
             <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-600 mb-1.5">
               2. PIN de Acceso:
@@ -117,12 +128,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div className="relative">
               <Lock className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
               <input
-                type="password"
+                type="text"
                 inputMode="numeric"
+                autoComplete="off"
+                spellCheck={false}
                 maxLength={8}
                 value={pin}
-                onChange={(e) => setPin(e.target.value)}
-                placeholder="••••"
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setPin(nextVal);
+                  setErrorMsg('');
+                  attemptLogin(nextVal, false);
+                }}
+                placeholder="1234"
                 className="w-full pl-11 pr-4 py-3.5 text-center text-2xl font-black tracking-[0.4em] rounded-xl border-2 border-slate-300 focus:border-blue-700 focus:outline-none"
                 required
               />
@@ -143,6 +161,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
             Entrar
           </button>
         </form>
+
+        {onOpenWeeklySchedule && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={onOpenWeeklySchedule}
+              className="px-3.5 py-2 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition"
+            >
+              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+              <span>Ver programa semanal</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

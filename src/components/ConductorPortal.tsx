@@ -46,6 +46,7 @@ interface ConductorPortalProps {
   onOpenSlotMap: (slot: ScheduleSlot) => void;
   onOpenTerritoryMap: (territoryId: string) => void;
   onOpenGeneralMap: () => void;
+  onOpenWeeklySchedule: () => void;
   onCompleteWholeTerritory: (
     territoryId: string,
     conductorName: string
@@ -101,6 +102,7 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
   onOpenSlotMap,
   onOpenTerritoryMap,
   onOpenGeneralMap,
+  onOpenWeeklySchedule,
   onCompleteWholeTerritory,
   onMarkNotificationRead,
 }) => {
@@ -216,15 +218,27 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenGeneralMap}
-          className="px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-white/25 font-extrabold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition shadow-xs shrink-0"
-          title="Ver el mapa completo de todos los territorios de la congregación"
-        >
-          <Map className="w-4 h-4 text-amber-300" />
-          <span>Mapa General</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenWeeklySchedule}
+            className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-blue-100 border border-white/15 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition shrink-0"
+            title="Ver el programa semanal general de la congregación"
+          >
+            <Calendar className="w-3.5 h-3.5 text-blue-200" />
+            <span>Programa</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenGeneralMap}
+            className="px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-white/25 font-extrabold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition shadow-xs shrink-0"
+            title="Ver el mapa completo de todos los territorios de la congregación"
+          >
+            <Map className="w-4 h-4 text-amber-300" />
+            <span>Mapa General</span>
+          </button>
+        </div>
       </div>
 
       {/* Bandeja de Notificaciones Push recibidas del Administrador */}

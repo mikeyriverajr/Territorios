@@ -76,10 +76,13 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
 
   const hasFirstFixRef = useRef(false);
   const watchIdRef = useRef<number | null>(null);
-  const lastCoordsRef = useRef<LatLngTuple | null>(null);
+  const lastBearingAnchorRef = useRef<LatLngTuple | null>(null);
   const lastHeadingRef = useRef<number | null>(null);
   const lastCompassTimeRef = useRef<number>(0);
+  const lastPrimaryCompassTimeRef = useRef<number>(0);
   const compassAttachedRef = useRef<boolean>(false);
+  const compassPermissionRequestedRef = useRef<boolean>(false);
+  const orientationSensorRef = useRef<{ stop: () => void } | null>(null);
 
   const updateHeadingThrottled = useCallback((nextHeading: number) => {
     const normalized = normalizeDegrees(nextHeading);
@@ -103,7 +106,9 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
         typeof webkitHeading === 'number' &&
         !Number.isNaN(webkitHeading)
       ) {
-        lastCompassTimeRef.current = Date.now();
+        const now = Date.now();
+        lastPrimaryCompassTimeRef.current = now;
+        lastCompassTimeRef.current = now;
         updateHeadingThrottled(webkitHeading + getScreenOrientationAngle());
         return;
       }
@@ -113,7 +118,9 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
         !Number.isNaN(e.alpha) &&
         (e.absolute === true || e.type === 'deviceorientationabsolute')
       ) {
-        lastCompassTimeRef.current = Date.now();
+        const now = Date.now();
+        lastPrimaryCompassTimeRef.current = now;
+        lastCompassTimeRef.current = now;
         updateHeadingThrottled(360 - e.alpha + getScreenOrientationAngle());
       }
     },
@@ -123,39 +130,90 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
   const attachCompassListener = useCallback(() => {
     if (typeof window === 'undefined' || compassAttachedRef.current) return;
 
-    const hasAbsolute = 'ondeviceorientationabsolute' in window;
-    const eventName = hasAbsolute
-      ? 'deviceorientationabsolute'
-      : 'deviceorientation';
-
+    // Listen to BOTH events: some Android browsers declare ondeviceorientationabsolute
+    // but emit valid compass readings only on deviceorientation (or vice versa).
     window.addEventListener(
-      eventName,
+      'deviceorientationabsolute',
       handleOrientationEvent as EventListener,
       true
     );
+    window.addEventListener(
+      'deviceorientation',
+      handleOrientationEvent as EventListener,
+      true
+    );
+
+    // Fallback to W3C AbsoluteOrientationSensor (Android Chrome) when orientation events are silent
+    const SensorCtor = (
+      window as unknown as {
+        AbsoluteOrientationSensor?: new (opts?: {
+          frequency?: number;
+          referenceFrame?: 'device' | 'screen';
+        }) => {
+          quaternion?: number[];
+          addEventListener: (type: string, fn: () => void) => void;
+          start: () => void;
+          stop: () => void;
+        };
+      }
+    ).AbsoluteOrientationSensor;
+
+    if (typeof SensorCtor === 'function') {
+      try {
+        const sensor = new SensorCtor({
+          frequency: 15,
+          referenceFrame: 'screen',
+        });
+        sensor.addEventListener('reading', () => {
+          if (Date.now() - lastPrimaryCompassTimeRef.current < 2000) return;
+          const q = sensor.quaternion;
+          if (!q || q.length < 4) return;
+          const [x, y, z, w] = q;
+          const yawRad = Math.atan2(
+            2 * (w * z + x * y),
+            1 - 2 * (y * y + z * z)
+          );
+          const headingDeg = 360 - (yawRad * 180) / Math.PI;
+          lastCompassTimeRef.current = Date.now();
+          updateHeadingThrottled(headingDeg);
+        });
+        sensor.addEventListener('error', () => {
+          // Ignore if permission not granted or sensor unavailable
+        });
+        sensor.start();
+        orientationSensorRef.current = sensor;
+      } catch {
+        // Ignore unsupported or blocked sensor
+      }
+    }
+
     compassAttachedRef.current = true;
-  }, [handleOrientationEvent]);
+  }, [handleOrientationEvent, updateHeadingThrottled]);
 
   const requestCompassPermission = useCallback(async () => {
     if (typeof window === 'undefined') return;
+    if (compassAttachedRef.current) return;
     const DevOrient = window.DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<'granted' | 'denied'>;
     };
     if (DevOrient && typeof DevOrient.requestPermission === 'function') {
+      compassPermissionRequestedRef.current = true;
       try {
         const result = await DevOrient.requestPermission();
         if (result === 'granted') {
           attachCompassListener();
         }
       } catch {
-        // Ignore if not called from a user gesture or unsupported
+        // Allow retry on a genuine user gesture if called outside one
+        compassPermissionRequestedRef.current = false;
       }
     } else {
       attachCompassListener();
     }
   }, [attachCompassListener]);
 
-  // Attach compass automatically on platforms that don't require explicit iOS permission
+  // Attach compass automatically on platforms that don't require explicit iOS permission,
+  // and on iOS request permission automatically on the first user tap while tracking.
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const DevOrient = window.DeviceOrientationEvent as unknown as {
@@ -166,23 +224,57 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
 
     if (!needsExplicitPermission) {
       attachCompassListener();
+    } else if (isTracking && !compassAttachedRef.current) {
+      const handleFirstGesture = () => {
+        if (
+          compassAttachedRef.current ||
+          compassPermissionRequestedRef.current
+        ) {
+          return;
+        }
+        void requestCompassPermission();
+      };
+      window.addEventListener('touchend', handleFirstGesture, {
+        capture: true,
+        passive: true,
+      });
+      window.addEventListener('click', handleFirstGesture, {
+        capture: true,
+        passive: true,
+      });
+      return () => {
+        window.removeEventListener('touchend', handleFirstGesture, true);
+        window.removeEventListener('click', handleFirstGesture, true);
+      };
     }
 
+    return undefined;
+  }, [isTracking, attachCompassListener, requestCompassPermission]);
+
+  // Clean up compass listeners and sensor on unmount
+  useEffect(() => {
     return () => {
       if (compassAttachedRef.current) {
-        const hasAbsolute = 'ondeviceorientationabsolute' in window;
-        const eventName = hasAbsolute
-          ? 'deviceorientationabsolute'
-          : 'deviceorientation';
         window.removeEventListener(
-          eventName,
+          'deviceorientationabsolute',
           handleOrientationEvent as EventListener,
           true
         );
+        window.removeEventListener(
+          'deviceorientation',
+          handleOrientationEvent as EventListener,
+          true
+        );
+        try {
+          orientationSensorRef.current?.stop();
+        } catch {
+          // Ignore stop errors
+        }
+        orientationSensorRef.current = null;
         compassAttachedRef.current = false;
       }
     };
-  }, [attachCompassListener, handleOrientationEvent]);
+  }, [handleOrientationEvent]);
 
   // Live geolocation watchPosition
   useEffect(() => {
@@ -202,29 +294,33 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
       );
       setError(null);
 
-      // Use GPS heading or movement bearing as fallback when compass isn't actively reporting
+      // Use GPS heading or cumulative walking bearing as fallback when compass isn't actively reporting
       const compassIsFresh = Date.now() - lastCompassTimeRef.current < 3000;
       if (!compassIsFresh) {
         if (
           pos.coords.heading !== null &&
           !Number.isNaN(pos.coords.heading) &&
-          (pos.coords.speed === null || pos.coords.speed > 0.3)
+          (pos.coords.speed === null || pos.coords.speed > 0.25)
         ) {
           updateHeadingThrottled(pos.coords.heading);
-        } else if (lastCoordsRef.current) {
+          lastBearingAnchorRef.current = nextCoords;
+        } else if (!lastBearingAnchorRef.current) {
+          lastBearingAnchorRef.current = nextCoords;
+        } else {
           const movedMeters = computeDistanceMeters(
-            lastCoordsRef.current,
+            lastBearingAnchorRef.current,
             nextCoords
           );
-          if (movedMeters >= 4) {
+          if (movedMeters >= 3) {
             updateHeadingThrottled(
-              computeBearingDegrees(lastCoordsRef.current, nextCoords)
+              computeBearingDegrees(lastBearingAnchorRef.current, nextCoords)
             );
+            lastBearingAnchorRef.current = nextCoords;
           }
         }
+      } else {
+        lastBearingAnchorRef.current = nextCoords;
       }
-
-      lastCoordsRef.current = nextCoords;
 
       if (!hasFirstFixRef.current) {
         hasFirstFixRef.current = true;
@@ -261,7 +357,7 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
 
   const setManualCoords = useCallback((manualCoords: LatLngTuple) => {
     setCoords(manualCoords);
-    lastCoordsRef.current = manualCoords;
+    lastBearingAnchorRef.current = manualCoords;
   }, []);
 
   return {

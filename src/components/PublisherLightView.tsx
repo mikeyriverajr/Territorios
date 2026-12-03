@@ -314,6 +314,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         weight: 2.5,
         dashArray: '6, 6',
         fillOpacity: 0.02,
+        interactive: false,
       }).addTo(group);
     }
 
@@ -514,20 +515,27 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
       {/* Selector de territorio si la salida tiene más de uno */}
       {assignedTerritories.length > 1 && (
-        <div className="bg-white border-b border-slate-200 px-3 py-2 flex gap-2">
-          {assignedTerritories.map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setActiveTerritoryId(t.id)}
-              className={`flex-1 py-1.5 px-3 rounded-xl font-black text-xs border cursor-pointer ${
-                activeTerritory?.id === t.id
-                  ? 'bg-blue-700 text-white border-blue-800'
-                  : 'bg-slate-100 text-slate-800 border-slate-300'
-              }`}
-            >
-              {t.name}
-            </button>
-          ))}
+        <div className="bg-blue-50/95 border-b border-blue-200 px-3 py-2 flex items-center gap-2 overflow-x-auto">
+          <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-white font-black text-[11px] uppercase tracking-wide shadow-2xs">
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>{assignedTerritories.length} mapas</span>
+          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            {assignedTerritories.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTerritoryId(t.id)}
+                className={`shrink-0 py-1.5 px-3 rounded-xl font-extrabold text-xs border-2 cursor-pointer transition ${
+                  activeTerritory?.id === t.id
+                    ? 'bg-blue-700 text-white border-blue-800 shadow-sm'
+                    : 'bg-white text-slate-800 border-blue-300 hover:bg-blue-100/70'
+                }`}
+              >
+                {t.name}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -562,6 +570,21 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
           >
             <Crosshair className="w-4 h-4" />
             <span>Anotar en mi ubicación GPS actual</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              startGpsTracking();
+              if (userGps && mapRef.current) {
+                mapRef.current.setView(userGps, 17);
+              }
+            }}
+            title="Centrar en mi ubicación GPS"
+            className="pointer-events-auto py-2.5 px-3 rounded-xl bg-white/95 hover:bg-white text-blue-900 font-extrabold text-xs shadow-xl border-2 border-blue-600 flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Crosshair className="w-4 h-4 text-blue-700" />
+            <span>Mi GPS</span>
           </button>
         </div>
 

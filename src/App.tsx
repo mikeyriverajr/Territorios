@@ -17,6 +17,7 @@ import {
 } from './types/territory';
 import {
   appendSyncAction,
+  clearAuthSession,
   completeAndReturnTerritory,
   fetchCloudDatabase,
   findBlockForCoordinates,
@@ -28,9 +29,11 @@ import {
   isCloudNewerThanLocal,
   isTerritoryAssignedTo,
   loadDatabase,
+  loadSavedAuthSession,
   markWholeTerritoryCompleted,
   resetTerritoryForNewCycle,
   sanitizeDatabase,
+  saveAuthSession,
   saveDatabase,
   syncTerritoryAssigneeFields,
 } from './services/storageAndSync';
@@ -43,6 +46,7 @@ import { FieldMapView } from './components/FieldMapView';
 import { GeneralMapView } from './components/GeneralMapView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { HelpCenterModal } from './components/HelpCenterModal';
+import { WeeklyScheduleModal } from './components/WeeklyScheduleModal';
 import { HelpCategoryId } from './services/helpContent';
 import { TerriMapLogo } from './components/TerriMapLogo';
 
@@ -161,6 +165,8 @@ export const App: React.FC = () => {
   const [isWizardOpen, setIsWizardOpen] = useState<boolean>(false);
   const [helpModalCategory, setHelpModalCategory] =
     useState<HelpCategoryId | null>(null);
+  const [isWeeklyScheduleOpen, setIsWeeklyScheduleOpen] =
+    useState<boolean>(false);
 
   // Sincronización periódica con la nube (Supabase o /api/cloud-state)
   useEffect(() => {
@@ -201,11 +207,48 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Restaurar sesión guardada (auto log-in) si existe y sigue siendo válida
+  useEffect(() => {
+    if (authRole !== null || !db.isConfigured) return;
+    const saved = loadSavedAuthSession();
+    if (!saved) return;
+
+    if (saved.conductorId) {
+      const matched = db.conductors.find((c) => c.id === saved.conductorId);
+      if (matched && matched.pin === saved.pin) {
+        setLoggedConductor(matched);
+        setAuthRole(
+          saved.role === 'admin' && matched.isAdmin ? 'admin' : 'conductor'
+        );
+        return;
+      }
+    } else if (
+      saved.role === 'admin' &&
+      db.adminPin &&
+      saved.pin === db.adminPin
+    ) {
+      setLoggedConductor(null);
+      setAuthRole('admin');
+      return;
+    }
+
+    if (initialCloudCheckDone) {
+      clearAuthSession();
+    }
+  }, [
+    authRole,
+    db.isConfigured,
+    db.conductors,
+    db.adminPin,
+    initialCloudCheckDone,
+  ]);
+
   // Mantener sincronizado el conductor logueado si cambian sus datos o permisos de Admin
   useEffect(() => {
     if (!loggedConductor) return;
     const updated = db.conductors.find((c) => c.id === loggedConductor.id);
     if (!updated) {
+      clearAuthSession();
       setLoggedConductor(null);
       setAuthRole(null);
       return;
@@ -216,9 +259,16 @@ export const App: React.FC = () => {
       updated.pin !== loggedConductor.pin
     ) {
       setLoggedConductor(updated);
+      const nextRole: 'admin' | 'conductor' =
+        authRole === 'admin' && updated.isAdmin ? 'admin' : 'conductor';
       if (authRole === 'admin' && !updated.isAdmin) {
         setAuthRole('conductor');
       }
+      saveAuthSession({
+        role: nextRole,
+        conductorId: updated.id,
+        pin: updated.pin,
+      });
     }
   }, [db.conductors, loggedConductor, authRole]);
 
@@ -525,6 +575,11 @@ export const App: React.FC = () => {
             null;
           setLoggedConductor(firstAdmin);
           setAuthRole('admin');
+          saveAuthSession({
+            role: 'admin',
+            conductorId: firstAdmin?.id,
+            pin: firstAdmin ? firstAdmin.pin : saved.adminPin,
+          });
           setMapOpenForTerritoryId(null);
           setIsGeneralMapOpen(false);
         }}
@@ -606,7 +661,21 @@ export const App: React.FC = () => {
               setLoggedConductor(conductor || null);
               setMapOpenForTerritoryId(null);
               setIsGeneralMapOpen(false);
+              saveAuthSession({
+                role,
+                conductorId: conductor?.id,
+                pin: conductor ? conductor.pin : db.adminPin,
+              });
             }}
+            onOpenWeeklySchedule={() => setIsWeeklyScheduleOpen(true)}
+          />
+
+          <WeeklyScheduleModal
+            isOpen={isWeeklyScheduleOpen}
+            onClose={() => setIsWeeklyScheduleOpen(false)}
+            congregationName={db.congregationName}
+            schedule={db.schedule}
+            territories={db.territories}
           />
 
           <HelpCenterModal
@@ -659,9 +728,14 @@ export const App: React.FC = () => {
                 setMapOpenForTerritoryId(null);
                 setActiveSlotForMap(null);
                 setIsGeneralMapOpen(false);
-                setAuthRole((prev) =>
-                  prev === 'admin' ? 'conductor' : 'admin'
-                );
+                const nextRole: 'admin' | 'conductor' =
+                  authRole === 'admin' ? 'conductor' : 'admin';
+                setAuthRole(nextRole);
+                saveAuthSession({
+                  role: nextRole,
+                  conductorId: loggedConductor.id,
+                  pin: loggedConductor.pin,
+                });
               }}
               className={`px-3 py-2 rounded-xl font-extrabold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition shadow-sm ${
                 authRole === 'admin'
@@ -690,6 +764,7 @@ export const App: React.FC = () => {
 
           <button
             onClick={() => {
+              clearAuthSession();
               setAuthRole(null);
               setLoggedConductor(null);
               setMapOpenForTerritoryId(null);
@@ -770,6 +845,7 @@ export const App: React.FC = () => {
               setMapOpenForTerritoryId(territoryId);
             }}
             onOpenGeneralMap={() => setIsGeneralMapOpen(true)}
+            onOpenWeeklySchedule={() => setIsWeeklyScheduleOpen(true)}
             onCompleteWholeTerritory={(territoryId, condName) =>
               handleCompleteWholeTerritory(territoryId, condName)
             }
@@ -1147,6 +1223,15 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      <WeeklyScheduleModal
+        isOpen={isWeeklyScheduleOpen}
+        onClose={() => setIsWeeklyScheduleOpen(false)}
+        congregationName={db.congregationName}
+        schedule={db.schedule}
+        territories={db.territories}
+        highlightConductorId={loggedConductor?.id}
+      />
 
       <HelpCenterModal
         isOpen={helpModalCategory !== null}

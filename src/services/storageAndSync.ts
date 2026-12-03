@@ -17,6 +17,52 @@ import { isPointInPolygon } from './kmlImporter';
 
 const STORAGE_KEY = 'territorios_congregacion_db_v3';
 const SUPABASE_CONFIG_KEY = 'territorios_supabase_config_v1';
+const AUTH_SESSION_KEY = 'territorios_auth_session_v1';
+
+export interface StoredAuthSession {
+  role: 'admin' | 'conductor';
+  conductorId?: string;
+  pin: string;
+}
+
+export function loadSavedAuthSession(): StoredAuthSession | null {
+  try {
+    const raw = localStorage.getItem(AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAuthSession>;
+    if (
+      (parsed.role === 'admin' || parsed.role === 'conductor') &&
+      typeof parsed.pin === 'string' &&
+      parsed.pin.trim().length > 0
+    ) {
+      return {
+        role: parsed.role,
+        conductorId:
+          typeof parsed.conductorId === 'string' ? parsed.conductorId : undefined,
+        pin: parsed.pin.trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthSession(session: StoredAuthSession): void {
+  try {
+    localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore storage errors (e.g. private browsing quota)
+  }
+}
+
+export function clearAuthSession(): void {
+  try {
+    localStorage.removeItem(AUTH_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export const DAYS_OF_WEEK = [
   'Domingo',

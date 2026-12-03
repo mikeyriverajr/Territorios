@@ -329,8 +329,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       gpsLayerRef,
       userGps,
       userHeading,
-      userAccuracy,
-      'Tu ubicación GPS actual'
+      userAccuracy
     );
   }, [userGps, userHeading, userAccuracy]);
 

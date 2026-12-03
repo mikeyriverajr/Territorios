@@ -15,6 +15,11 @@
   border: none !important;
 }
 
+.custom-google-maps-gps,
+.custom-google-maps-gps * {
+  pointer-events: none !important;
+}
+
 .leaflet-container {
   font-family: inherit;
 }

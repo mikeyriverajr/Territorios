@@ -28,8 +28,7 @@ export function syncGpsMarkerOnMap(
   handleRef: React.MutableRefObject<GpsLayerHandle | null>,
   coords: LatLngTuple | null,
   heading: number | null,
-  accuracy?: number | null,
-  tooltipText?: string
+  accuracy?: number | null
 ): void {
   if (!map) return;
 
@@ -55,19 +54,20 @@ export function syncGpsMarkerOnMap(
       className: 'custom-google-maps-gps',
       html: `<div style="position:relative;width:72px;height:72px;pointer-events:none;">
         <div class="gps-beam-wrapper" style="position:absolute;top:0;left:0;width:72px;height:72px;transform:rotate(${initialRotate}deg);transform-origin:36px 36px;pointer-events:none;transition:transform 0.16s linear,opacity 0.2s ease;opacity:${initialOpacity};">
-          <svg width="72" height="72" viewBox="0 0 72 72">
+          <svg width="72" height="72" viewBox="0 0 72 72" style="pointer-events:none;">
             <defs>
               <radialGradient id="${gradId}" cx="50%" cy="50%" r="50%">
-                <stop offset="0%" stop-color="#2563eb" stop-opacity="0.62"/>
-                <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.24"/>
+                <stop offset="0%" stop-color="#2563eb" stop-opacity="0.78"/>
+                <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.38"/>
                 <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
               </radialGradient>
             </defs>
-            <path d="M 36 36 L 14 5 A 36 36 0 0 1 58 5 Z" fill="url(#${gradId})" />
+            <path d="M 36 36 L 13 5 A 36 36 0 0 1 59 5 Z" fill="url(#${gradId})" />
+            <path d="M 36 16 L 41 24 L 36 22 L 31 24 Z" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.2" stroke-linejoin="round" />
           </svg>
         </div>
-        <div style="position:absolute;top:24px;left:24px;width:24px;height:24px;border-radius:9999px;background:rgba(37,99,235,0.28);animation:ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
-        <div style="position:absolute;top:28px;left:28px;width:16px;height:16px;border-radius:9999px;background:#2563eb;border:2.5px solid #ffffff;box-shadow:0 1px 6px rgba(0,0,0,0.48);"></div>
+        <div style="position:absolute;top:24px;left:24px;width:24px;height:24px;border-radius:9999px;background:rgba(37,99,235,0.28);animation:ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;pointer-events:none;"></div>
+        <div style="position:absolute;top:28px;left:28px;width:16px;height:16px;border-radius:9999px;background:#2563eb;border:2.5px solid #ffffff;box-shadow:0 1px 6px rgba(0,0,0,0.48);pointer-events:none;"></div>
       </div>`,
       iconSize: [72, 72],
       iconAnchor: [36, 36],
@@ -75,13 +75,10 @@ export function syncGpsMarkerOnMap(
 
     const marker = L.marker(coords, {
       icon: gpsIcon,
-      zIndexOffset: 1000,
-      interactive: Boolean(tooltipText),
+      zIndexOffset: 600,
+      interactive: false,
+      keyboard: false,
     }).addTo(map);
-
-    if (tooltipText) {
-      marker.bindTooltip(tooltipText, { direction: 'top', offset: [0, -10] });
-    }
 
     let accuracyCircle: L.Circle | null = null;
     if (typeof accuracy === 'number' && accuracy > 12 && accuracy <= 250) {

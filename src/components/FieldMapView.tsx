@@ -547,8 +547,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       gpsLayerRef,
       userGps,
       userHeading,
-      userAccuracy,
-      '📍 Tu ubicación GPS actual'
+      userAccuracy
     );
   }, [userGps, userHeading, userAccuracy, hasActiveTerritory]);
 
@@ -799,7 +798,10 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                 )}
               </div>
               <button
-                onClick={() => setShowInitialBriefing(false)}
+                onClick={() => {
+                  void requestCompassPermission();
+                  setShowInitialBriefing(false);
+                }}
                 className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-6 h-6" />
@@ -1139,7 +1141,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
               Salidas
             </button>
 
-            {selectableTerritories.length > 1 ? (
+            {canSwitchAllTerritories && selectableTerritories.length > 1 ? (
               <select
                 value={activeTerritory.id}
                 onChange={(e) => {
@@ -1156,9 +1158,22 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                 ))}
               </select>
             ) : (
-              <span className="font-black text-sm sm:text-base text-slate-900 truncate">
-                {activeTerritory.name}
-              </span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-black text-sm sm:text-base text-slate-900 truncate">
+                  {activeTerritory.name}
+                </span>
+                {selectableTerritories.length > 1 && (
+                  <span className="shrink-0 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-black text-[11px]">
+                    {Math.max(
+                      1,
+                      selectableTerritories.findIndex(
+                        (t) => t.id === activeTerritory.id
+                      ) + 1
+                    )}
+                    /{selectableTerritories.length}
+                  </span>
+                )}
+              </div>
             )}
           </div>
 
@@ -1172,6 +1187,63 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
             <span>{copiedPubLink ? '¡Link copiado!' : 'Link Publicadores'}</span>
           </button>
         </div>
+
+        {/* Barra visible de pestañas/píldoras cuando la salida o asignación tiene más de un mapa */}
+        {!canSwitchAllTerritories && selectableTerritories.length > 1 && (
+          <div className="bg-blue-50/95 border-b border-blue-200 px-3 py-2 flex items-center gap-2 overflow-x-auto z-10 shrink-0">
+            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-white font-black text-[11px] uppercase tracking-wide shadow-2xs">
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>{selectableTerritories.length} mapas</span>
+            </span>
+
+            <div className="flex items-center gap-1.5 min-w-0">
+              {selectableTerritories.map((t) => {
+                const isActive = t.id === activeTerritory.id;
+                const tBlocks = blocks.filter((b) => b.territoryId === t.id);
+                const tDone = tBlocks.filter(
+                  (b) => b.status === 'completada'
+                ).length;
+                const isAllDone =
+                  t.status === 'completado' ||
+                  (tBlocks.length > 0 && tDone === tBlocks.length);
+
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      if (!selectableTerritoryIdSet.has(t.id)) return;
+                      onSelectTerritory(t.id);
+                      setSelectedPointId(null);
+                    }}
+                    className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border-2 font-extrabold text-xs cursor-pointer transition ${
+                      isActive
+                        ? 'bg-blue-700 text-white border-blue-800 shadow-sm'
+                        : 'bg-white text-slate-800 border-blue-300 hover:bg-blue-100/70'
+                    }`}
+                  >
+                    <span>{t.name}</span>
+                    {tBlocks.length > 0 && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                          isActive
+                            ? isAllDone
+                              ? 'bg-emerald-400/25 text-emerald-100'
+                              : 'bg-white/20 text-white'
+                            : isAllDone
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {isAllDone ? '✓' : `${tDone}/${tBlocks.length}`}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {(gpsStatusText || currentUserBlock) && (
           <div className="bg-blue-900 text-white px-3.5 py-1.5 text-xs sm:text-sm font-bold flex items-center justify-between z-10">
