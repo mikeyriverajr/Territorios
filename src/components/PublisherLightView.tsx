@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  Car,
   Check,
   CheckCircle2,
+  Clock,
   Crosshair,
   Edit3,
   ExternalLink,
@@ -12,6 +14,7 @@ import {
   MapPin,
   Move,
   Navigation,
+  RotateCcw,
   Route,
   X,
 } from 'lucide-react';
@@ -62,6 +65,8 @@ interface PublisherLightViewProps {
     blockCode?: string;
     lat: number;
     lng: number;
+    category?: 'no_en_casa' | 'casa_rural';
+    initialStatus?: HousePointStatus;
     label: string;
     notes?: string;
   }) => void;
@@ -140,14 +145,42 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     [housePoints, activeTerritory]
   );
 
+  const isRuralTerritory = activeTerritory?.type === 'rural';
+
+  const ruralHouses = useMemo(() => {
+    if (!activeTerritory) return [];
+    if (activeTerritory.type === 'rural') {
+      return territoryPoints.filter((p) => p.category !== 'no_visitar');
+    }
+    if (activeTerritory.type === 'mixto') {
+      return territoryPoints.filter((p) => p.category === 'casa_rural');
+    }
+    return [];
+  }, [territoryPoints, activeTerritory]);
+
+  const showRuralSection =
+    isRuralTerritory ||
+    (activeTerritory?.type === 'mixto' && ruralHouses.length > 0);
+
+  const pendingRuralHouses = useMemo(
+    () => ruralHouses.filter((p) => p.status !== 'atendido'),
+    [ruralHouses]
+  );
+
+  const visitedRuralHouses = useMemo(
+    () => ruralHouses.filter((p) => p.status === 'atendido'),
+    [ruralHouses]
+  );
+
   const pendingNotAtHome = useMemo(
     () =>
       territoryPoints.filter(
         (p) =>
-          p.status === 'no_en_casa' ||
-          (p.category === 'casa_rural' && p.status === 'pendiente')
+          p.status === 'no_en_casa' &&
+          p.category !== 'casa_rural' &&
+          activeTerritory?.type !== 'rural'
       ),
-    [territoryPoints]
+    [territoryPoints, activeTerritory]
   );
 
   // Borrador al tocar el mapa (o usar GPS)
@@ -156,6 +189,8 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     lng: number;
     blockId?: string;
     blockCode?: string;
+    category: 'no_en_casa' | 'casa_rural';
+    initialStatus: HousePointStatus;
     previewCode: string;
     description: string;
   } | null>(null);
@@ -165,6 +200,18 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [sortByDistance, setSortByDistance] = useState<boolean>(false);
+  const [ruralFilter, setRuralFilter] = useState<
+    'pendientes' | 'todas' | 'atendidas'
+  >('pendientes');
+  const [sortRuralByDistance, setSortRuralByDistance] =
+    useState<boolean>(false);
+  const [isSelectingRuralRoute, setIsSelectingRuralRoute] =
+    useState<boolean>(false);
+  const [selectedRuralRouteIds, setSelectedRuralRouteIds] = useState<string[]>(
+    []
+  );
+  const [ruralRouteLimitNotice, setRuralRouteLimitNotice] =
+    useState<boolean>(false);
   const [movingPointId, setMovingPointId] = useState<string | null>(null);
   const [movingCoords, setMovingCoords] = useState<LatLngTuple | null>(null);
   const [editingPointDraft, setEditingPointDraft] = useState<{
@@ -251,18 +298,53 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     return `${prefix}-${maxSeq + 1}`;
   };
 
+  const toggleRuralRoutePoint = (pointId: string) => {
+    setSelectedRuralRouteIds((prev) => {
+      if (prev.includes(pointId)) {
+        setRuralRouteLimitNotice(false);
+        return prev.filter((id) => id !== pointId);
+      }
+      if (prev.length >= 9) {
+        setRuralRouteLimitNotice(true);
+        return prev;
+      }
+      setRuralRouteLimitNotice(false);
+      return [...prev, pointId];
+    });
+  };
+
+  useEffect(() => {
+    setIsSelectingRuralRoute(false);
+    setSelectedRuralRouteIds([]);
+    setRuralRouteLimitNotice(false);
+  }, [activeTerritory?.id]);
+
+  useEffect(() => {
+    const validIds = new Set(ruralHouses.map((p) => p.id));
+    setSelectedRuralRouteIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [ruralHouses]);
+
   const openDraftAtCoordinates = (coords: LatLngTuple, explicitBlock?: Block) => {
     if (!activeTerritory) return;
     const matchedBlock =
       explicitBlock ||
       findBlockForCoordinates(blocks, activeTerritory.id, coords);
     const bCode = matchedBlock?.code;
+    const defaultCategory: 'no_en_casa' | 'casa_rural' =
+      activeTerritory.type === 'rural'
+        ? 'casa_rural'
+        : activeTerritory.type === 'mixto' && !matchedBlock
+        ? 'casa_rural'
+        : 'no_en_casa';
     setIsChangingBlock(false);
     setFormDraft({
       lat: Number(coords[0].toFixed(6)),
       lng: Number(coords[1].toFixed(6)),
       blockId: matchedBlock?.id,
       blockCode: bCode,
+      category: defaultCategory,
+      initialStatus:
+        defaultCategory === 'casa_rural' ? 'pendiente' : 'no_en_casa',
       previewCode: computeNextShortCode(bCode),
       description: '',
     });
@@ -411,16 +493,32 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
     // Iconos circulares pequeños (22x22px) para que no se encimen aunque haya muchos
     territoryPoints.forEach((pt, idx) => {
-      if (pt.status === 'atendido') return;
+      const isRuralPin = isRuralTerritory || pt.category === 'casa_rural';
+      if (pt.status === 'atendido' && !isRuralPin) return;
 
       const isNoVisitar = pt.category === 'no_visitar';
-      const bg = isNoVisitar ? '#dc2626' : '#f97316';
+      const bg = isNoVisitar
+        ? '#dc2626'
+        : pt.status === 'atendido'
+        ? '#16a34a'
+        : isRuralPin && pt.status === 'pendiente'
+        ? '#2563eb'
+        : '#f97316';
       const displayNum = isNoVisitar
         ? '!'
+        : pt.status === 'atendido'
+        ? '✓'
         : String(pt.seqNumber ?? idx + 1);
       const isMovingThis = pt.id === movingPointId;
+      const isInRoute =
+        isSelectingRuralRoute && selectedRuralRouteIds.includes(pt.id);
+      const isSelected = pt.id === selectedPointId;
       const ringStyle = isMovingThis
         ? 'box-shadow:0 0 0 4px #38bdf8,0 4px 12px rgba(0,0,0,0.7);transform:scale(1.2);'
+        : isInRoute
+        ? 'box-shadow:0 0 0 4px #4f46e5,0 3px 10px rgba(0,0,0,0.65);transform:scale(1.18);'
+        : isSelected
+        ? 'box-shadow:0 0 0 3px #fde047,0 2px 8px rgba(0,0,0,0.6);'
         : 'box-shadow:0 2px 6px rgba(0,0,0,0.6);';
 
       const pinIcon = L.divIcon({
@@ -451,12 +549,26 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         m.on('click', (e: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(e);
           if (movingPointId) return;
+          if (isSelectingRuralRoute && !isNoVisitar && isRuralPin) {
+            toggleRuralRoutePoint(pt.id);
+            return;
+          }
           setSelectedPointId(pt.id);
         });
       }
     });
 
-  }, [activeTerritory, territoryBlocks, territoryPoints, movingPointId, movingCoords]);
+  }, [
+    activeTerritory,
+    territoryBlocks,
+    territoryPoints,
+    movingPointId,
+    movingCoords,
+    isRuralTerritory,
+    isSelectingRuralRoute,
+    selectedRuralRouteIds,
+    selectedPointId,
+  ]);
 
   // Marcador azul GPS en vivo con haz de dirección (sin redibujar los polígonos)
   useEffect(() => {
@@ -529,6 +641,50 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     [userGps, pendingNotAtHome]
   );
 
+  const displayedRuralHouses = useMemo(() => {
+    const filtered = ruralHouses.filter((p) => {
+      if (ruralFilter === 'pendientes') return p.status !== 'atendido';
+      if (ruralFilter === 'atendidas') return p.status === 'atendido';
+      return true;
+    });
+
+    return [...filtered].sort((a, b) => {
+      if (ruralFilter === 'todas') {
+        const aVisited = a.status === 'atendido' ? 1 : 0;
+        const bVisited = b.status === 'atendido' ? 1 : 0;
+        if (aVisited !== bVisited) return aVisited - bVisited;
+      }
+      if (sortRuralByDistance && userGps) {
+        return (
+          getDistanceMeters(userGps, [a.lat, a.lng]) -
+          getDistanceMeters(userGps, [b.lat, b.lng])
+        );
+      }
+      return 0;
+    });
+  }, [ruralHouses, ruralFilter, sortRuralByDistance, userGps]);
+
+  const ruralAutoRouteUrl = useMemo(
+    () =>
+      getGoogleMapsMultiStopRouteUrl(userGps, pendingRuralHouses, 'driving'),
+    [userGps, pendingRuralHouses]
+  );
+
+  const selectedRuralRoutePoints = useMemo(
+    () => ruralHouses.filter((p) => selectedRuralRouteIds.includes(p.id)),
+    [ruralHouses, selectedRuralRouteIds]
+  );
+
+  const ruralCustomRouteUrl = useMemo(
+    () =>
+      getGoogleMapsMultiStopRouteUrl(
+        userGps,
+        selectedRuralRoutePoints,
+        'driving'
+      ),
+    [userGps, selectedRuralRoutePoints]
+  );
+
   const handleSaveEditedPoint = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPointDraft || !onEditHousePoint) return;
@@ -572,7 +728,11 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     e.preventDefault();
     if (!formDraft || !activeTerritory) return;
 
-    const label = formDraft.description.trim() || 'Casa sin número';
+    const label =
+      formDraft.description.trim() ||
+      (formDraft.category === 'casa_rural'
+        ? 'Casa Rural (Pin GPS)'
+        : 'Casa sin número');
 
     onAddNotAtHome({
       territoryId: activeTerritory.id,
@@ -580,6 +740,11 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       blockCode: formDraft.blockCode,
       lat: formDraft.lat,
       lng: formDraft.lng,
+      category: formDraft.category,
+      initialStatus:
+        formDraft.category === 'casa_rural'
+          ? formDraft.initialStatus
+          : undefined,
       label,
     });
 
@@ -637,8 +802,9 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                   })()}
             </div>
             <div className="font-black text-sm sm:text-base truncate">
-              {activeTerritory?.name} — Toque la casa en el mapa para anotar "No
-              en casa"
+              {isRuralTerritory
+                ? `${activeTerritory?.name} — Casas rurales (toca una casa o el mapa para marcar)`
+                : `${activeTerritory?.name} — Toque la casa en el mapa para anotar "No en casa"`}
             </div>
           </div>
         </div>
@@ -746,12 +912,21 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                 Cancelar
               </button>
             </div>
+          ) : isSelectingRuralRoute ? (
+            <div className="bg-indigo-700/95 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-white/25 flex items-center gap-1.5">
+              <Route className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>
+                Toca pines o casas para armar ruta (
+                {selectedRuralRouteIds.length}/9)
+              </span>
+            </div>
           ) : (
             <div className="bg-slate-900/85 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-slate-700 flex items-center gap-1.5">
               <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span>
-                Toque directamente sobre la casa en el mapa para anotar "No en
-                casa"
+                {isRuralTerritory
+                  ? 'Toque en el mapa para marcar una nueva casa rural'
+                  : 'Toque directamente sobre la casa en el mapa para anotar "No en casa"'}
               </span>
             </div>
           )}
@@ -767,7 +942,11 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
             className="pointer-events-auto py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm shadow-xl flex items-center gap-2 cursor-pointer border-2 border-white"
           >
             <Crosshair className="w-4 h-4" />
-            <span>Anotar en mi ubicación GPS actual</span>
+            <span>
+              {isRuralTerritory
+                ? 'Marcar casa rural en mi GPS'
+                : 'Anotar en mi ubicación GPS actual'}
+            </span>
           </button>
 
           <button
@@ -794,11 +973,24 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                 <span className="inline-block text-xs font-black uppercase px-2 py-0.5 rounded bg-amber-200 text-amber-950">
                   {selectedPoint.category === 'no_visitar'
                     ? `🛑 NO VISITAR (${selectedPoint.shortCode || 'NV'})`
+                    : selectedPoint.category === 'casa_rural'
+                    ? `🏡 Casa Rural #${selectedPoint.shortCode || selectedPoint.seqNumber || 1}`
                     : `🏠 Casa #${selectedPoint.shortCode || selectedPoint.seqNumber || 1}`}
                 </span>
                 <div className="font-black text-sm sm:text-base text-slate-900 mt-1">
                   {selectedPoint.label}
                 </div>
+                {userGps && (
+                  <div className="text-[11px] font-extrabold text-blue-700 mt-0.5">
+                    📍 A{' '}
+                    {formatDistanceLabel(
+                      getDistanceMeters(userGps, [
+                        selectedPoint.lat,
+                        selectedPoint.lng,
+                      ])
+                    )}
+                  </div>
+                )}
                 {selectedPoint.notes && (
                   <div className="text-xs text-slate-600">
                     {selectedPoint.notes}
@@ -830,34 +1022,69 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                   </div>
                 )}
 
+                <a
+                  href={getGoogleMapsNavigationUrl(
+                    selectedPoint.lat,
+                    selectedPoint.lng,
+                    isRuralTerritory || selectedPoint.category === 'casa_rural'
+                      ? 'driving'
+                      : 'walking'
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-2.5 px-3 bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1"
+                >
+                  <Navigation className="w-3.5 h-3.5" />
+                  Cómo llegar{' '}
+                  {isRuralTerritory || selectedPoint.category === 'casa_rural'
+                    ? '(Auto)'
+                    : ''}
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+
                 <div className="grid grid-cols-2 gap-2">
-                  <a
-                    href={getGoogleMapsNavigationUrl(
-                      selectedPoint.lat,
-                      selectedPoint.lng
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="py-2 px-3 bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1"
-                  >
-                    <Navigation className="w-3.5 h-3.5" />
-                    Cómo llegar
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {selectedPoint.status === 'atendido' &&
+                  selectedPoint.category === 'casa_rural' ? (
+                    <button
+                      onClick={() => {
+                        onMarkHouseVisited(selectedPoint.id, 'pendiente');
+                        setSelectedPointId(null);
+                      }}
+                      className="py-2 px-3 bg-slate-700 hover:bg-slate-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reabrir
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        onMarkHouseVisited(selectedPoint.id, 'atendido');
+                        setSelectedPointId(null);
+                        setSavedToast(
+                          `✅ Casa ${selectedPoint.shortCode || ''} marcada como atendida`
+                        );
+                        setTimeout(() => setSavedToast(null), 3500);
+                      }}
+                      className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      ¡Ya atendieron!
+                    </button>
+                  )}
 
                   <button
                     onClick={() => {
-                      onMarkHouseVisited(selectedPoint.id, 'atendido');
+                      onMarkHouseVisited(selectedPoint.id, 'no_en_casa');
                       setSelectedPointId(null);
                       setSavedToast(
-                        `✅ Casa ${selectedPoint.shortCode || ''} marcada como atendida`
+                        `🏠 Casa ${selectedPoint.shortCode || ''} marcada "No en casa"`
                       );
                       setTimeout(() => setSavedToast(null), 3500);
                     }}
-                    className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                    className="py-2 px-3 bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
                   >
-                    <Check className="w-3.5 h-3.5" />
-                    ¡Ya atendieron!
+                    <Clock className="w-3.5 h-3.5" />
+                    No en casa
                   </button>
                 </div>
 
@@ -900,58 +1127,364 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         )}
       </div>
 
-      {/* 2. LISTA COMPACTA DE "NO EN CASA" PENDIENTES CON SU IDENTIFICADOR ÚNICO (1A-1, 1A-2...) */}
-      <div className="max-w-3xl w-full mx-auto p-3.5 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-            <Home className="w-4 h-4 text-amber-600" />
-            Casas "No en casa" en {activeTerritory?.name} (
-            {pendingNotAtHome.length})
-          </h2>
+      {/* 2. LISTAS DE CASAS RURALES Y "NO EN CASA" PENDIENTES */}
+      <div className="max-w-3xl w-full mx-auto p-3.5 space-y-5">
+        {showRuralSection && (
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                <Home className="w-4 h-4 text-blue-700" />
+                Casas Rurales en {activeTerritory?.name} (
+                {visitedRuralHouses.length}/{ruralHouses.length} visitadas)
+              </h2>
 
-          {pendingNotAtHome.length > 0 && (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !sortByDistance;
-                  if (next && !userGps) {
-                    startGpsTracking();
-                  }
-                  setSortByDistance(next);
-                }}
-                className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
-                  sortByDistance
-                    ? 'bg-blue-700 text-white border-blue-800'
-                    : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
-                }`}
-              >
-                <Crosshair className="w-3 h-3" />
-                <span>Más cercanas</span>
-              </button>
-              {multiStopRouteUrl && (
-                <a
-                  href={multiStopRouteUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-2 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1"
-                >
-                  <Route className="w-3 h-3" />
-                  <span>Ruta a pie</span>
-                </a>
+              {ruralHouses.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !sortRuralByDistance;
+                      if (next && !userGps) {
+                        startGpsTracking();
+                      }
+                      setSortRuralByDistance(next);
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
+                      sortRuralByDistance
+                        ? 'bg-blue-700 text-white border-blue-800'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>Más cercanas</span>
+                  </button>
+                  {ruralAutoRouteUrl && (
+                    <a
+                      href={ruralAutoRouteUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1"
+                    >
+                      <Car className="w-3 h-3" />
+                      <span>Ruta en auto</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsSelectingRuralRoute((v) => !v);
+                      setRuralRouteLimitNotice(false);
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
+                      isSelectingRuralRoute
+                        ? 'bg-indigo-700 text-white border-indigo-800'
+                        : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-300'
+                    }`}
+                  >
+                    <Route className="w-3 h-3" />
+                    <span>Armar ruta</span>
+                  </button>
+                </div>
               )}
             </div>
-          )}
-        </div>
 
-        {pendingNotAtHome.length === 0 ? (
-          <div className="bg-white rounded-xl border border-slate-200 p-3 text-center text-xs text-slate-500">
-            No hay casas "No en casa" pendientes en este territorio. Toque
-            cualquier casa en el mapa satelital arriba para agregar una.
+            {ruralHouses.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    {
+                      key: 'pendientes',
+                      label: `Por visitar (${pendingRuralHouses.length})`,
+                    },
+                    {
+                      key: 'atendidas',
+                      label: `Visitadas (${visitedRuralHouses.length})`,
+                    },
+                    {
+                      key: 'todas',
+                      label: `Todas (${ruralHouses.length})`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setRuralFilter(tab.key)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer transition ${
+                      ruralFilter === tab.key
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {isSelectingRuralRoute && (
+              <div className="p-2.5 rounded-xl bg-indigo-50 border-2 border-indigo-300 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-black text-indigo-950">
+                    Ruta personalizada: {selectedRuralRouteIds.length}/9 paradas
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsSelectingRuralRoute(false);
+                      setRuralRouteLimitNotice(false);
+                    }}
+                    className="text-[11px] font-bold text-indigo-800 hover:underline cursor-pointer"
+                  >
+                    Listo
+                  </button>
+                </div>
+                {ruralRouteLimitNotice && (
+                  <div className="text-[11px] font-bold text-amber-800">
+                    Google Maps admite hasta 9 paradas por ruta.
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  {ruralCustomRouteUrl ? (
+                    <a
+                      href={ruralCustomRouteUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 py-1.5 px-3 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white font-extrabold text-xs text-center inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Car className="w-3.5 h-3.5" />
+                      Abrir ruta ({selectedRuralRouteIds.length})
+                    </a>
+                  ) : (
+                    <span className="flex-1 text-[11px] text-indigo-800 font-semibold">
+                      Toca casas de la lista o pines del mapa.
+                    </span>
+                  )}
+                  {selectedRuralRouteIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedRuralRouteIds([]);
+                        setRuralRouteLimitNotice(false);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-900 font-bold text-xs cursor-pointer"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {ruralHouses.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-3 text-center text-xs text-slate-500">
+                No hay casas rurales registradas en este territorio. Toque
+                cualquier punto del mapa satelital arriba para marcar una.
+              </div>
+            ) : displayedRuralHouses.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-3 text-center text-xs text-slate-500">
+                No hay casas en esta vista. Cambia el filtro arriba.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {displayedRuralHouses.map((pt, idx) => {
+                  const code =
+                    pt.shortCode ||
+                    `T${activeTerritory?.number ?? 1}-${pt.seqNumber ?? idx + 1}`;
+                  const distanceLabel = userGps
+                    ? formatDistanceLabel(
+                        getDistanceMeters(userGps, [pt.lat, pt.lng])
+                      )
+                    : '';
+                  const lastAttempt = pt.attempts?.[pt.attempts.length - 1];
+                  const isChecked = selectedRuralRouteIds.includes(pt.id);
+                  const isVisited = pt.status === 'atendido';
+                  const isNotAtHome = pt.status === 'no_en_casa';
+                  return (
+                    <div
+                      key={pt.id}
+                      onClick={() => {
+                        if (isSelectingRuralRoute) {
+                          toggleRuralRoutePoint(pt.id);
+                          return;
+                        }
+                        setSelectedPointId(pt.id);
+                        mapRef.current?.setView([pt.lat, pt.lng], 17);
+                      }}
+                      className={`p-2.5 rounded-xl border-2 cursor-pointer shadow-2xs space-y-2 ${
+                        isSelectingRuralRoute && isChecked
+                          ? 'bg-indigo-50 border-indigo-500'
+                          : isVisited
+                          ? 'bg-emerald-50/70 border-emerald-300'
+                          : isNotAtHome
+                          ? 'bg-amber-50 border-amber-400'
+                          : 'bg-white hover:bg-blue-50/40 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          {isSelectingRuralRoute && (
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleRuralRoutePoint(pt.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="mt-1 w-4 h-4 accent-indigo-700 cursor-pointer shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="px-2 py-0.5 rounded-md bg-slate-800 text-white font-black text-[11px]">
+                                {code}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                                  isVisited
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : isNotAtHome
+                                    ? 'bg-amber-200 text-amber-950'
+                                    : 'bg-blue-100 text-blue-900'
+                                }`}
+                              >
+                                {isVisited
+                                  ? '✅ Visitada'
+                                  : isNotAtHome
+                                  ? '🏠 No en casa'
+                                  : '🏡 Pendiente'}
+                              </span>
+                            </div>
+                            <div className="text-xs font-bold text-slate-900 mt-1">
+                              {pt.label}
+                            </div>
+                            {(distanceLabel || lastAttempt?.timeOfDay) && (
+                              <div className="flex items-center gap-1 text-[10px] font-bold text-slate-500 mt-0.5">
+                                {distanceLabel && (
+                                  <span className="text-blue-700">
+                                    📍 {distanceLabel}
+                                  </span>
+                                )}
+                                {distanceLabel && lastAttempt?.timeOfDay && (
+                                  <span>·</span>
+                                )}
+                                {lastAttempt?.timeOfDay && (
+                                  <span>Últ: {lastAttempt.timeOfDay}</span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <a
+                          href={getGoogleMapsNavigationUrl(
+                            pt.lat,
+                            pt.lng,
+                            'driving'
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex-1 py-1.5 px-2 rounded-lg bg-blue-700 text-white font-extrabold text-[11px] text-center"
+                        >
+                          Ir (Auto)
+                        </a>
+                        {isVisited ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMarkHouseVisited(pt.id, 'pendiente');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-700 text-white font-extrabold text-[11px] cursor-pointer"
+                          >
+                            Reabrir
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMarkHouseVisited(pt.id, 'atendido');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white font-extrabold text-[11px] cursor-pointer"
+                            >
+                              ✓ Atendido
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMarkHouseVisited(pt.id, 'no_en_casa');
+                              }}
+                              className="px-2 py-1.5 rounded-lg bg-amber-500 text-white font-extrabold text-[11px] cursor-pointer"
+                            >
+                              No en casa
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {displayedPendingNotAtHome.map((pt, idx) => {
+        )}
+
+        {!isRuralTerritory && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                <Home className="w-4 h-4 text-amber-600" />
+                Casas "No en casa" en {activeTerritory?.name} (
+                {pendingNotAtHome.length})
+              </h2>
+
+              {pendingNotAtHome.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !sortByDistance;
+                      if (next && !userGps) {
+                        startGpsTracking();
+                      }
+                      setSortByDistance(next);
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
+                      sortByDistance
+                        ? 'bg-blue-700 text-white border-blue-800'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>Más cercanas</span>
+                  </button>
+                  {multiStopRouteUrl && (
+                    <a
+                      href={multiStopRouteUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1"
+                    >
+                      <Route className="w-3 h-3" />
+                      <span>Ruta a pie</span>
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {pendingNotAtHome.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-3 text-center text-xs text-slate-500">
+                No hay casas "No en casa" pendientes en este territorio. Toque
+                cualquier casa en el mapa satelital arriba para agregar una.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {displayedPendingNotAtHome.map((pt, idx) => {
               const code =
                 pt.shortCode ||
                 `${pt.blockCode || `T${activeTerritory?.number ?? 1}`}-${
@@ -1023,23 +1556,43 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
             })}
           </div>
         )}
+          </div>
+        )}
       </div>
 
-      {/* MODAL PARA GUARDAR EL "NO EN CASA" AL TOCAR EL MAPA */}
+      {/* MODAL PARA GUARDAR EL "NO EN CASA" O CASA RURAL AL TOCAR EL MAPA */}
       {formDraft && (
         <div className="fixed inset-0 z-[2000] bg-slate-900/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
             onSubmit={handleSaveNotAtHome}
-            className="bg-white rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-2xl border-t-4 border-amber-500"
+            className={`bg-white rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-2xl border-t-4 ${
+              formDraft.category === 'casa_rural'
+                ? 'border-blue-700'
+                : 'border-amber-500'
+            }`}
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div className="flex items-center gap-2.5">
-                <span className="px-3 py-1.5 rounded-xl bg-amber-500 text-white font-black text-sm">
+                <span
+                  className={`px-3 py-1.5 rounded-xl text-white font-black text-sm ${
+                    formDraft.category === 'casa_rural'
+                      ? 'bg-blue-700'
+                      : 'bg-amber-500'
+                  }`}
+                >
                   #{formDraft.previewCode}
                 </span>
                 <div>
-                  <span className="text-[11px] font-extrabold uppercase text-amber-800 block">
-                    Nuevo "No en Casa"
+                  <span
+                    className={`text-[11px] font-extrabold uppercase block ${
+                      formDraft.category === 'casa_rural'
+                        ? 'text-blue-800'
+                        : 'text-amber-800'
+                    }`}
+                  >
+                    {formDraft.category === 'casa_rural'
+                      ? 'Nueva Casa Rural'
+                      : 'Nuevo "No en Casa"'}
                   </span>
                   <div className="flex items-center gap-2 mt-0.5">
                     <h2 className="text-lg font-black text-slate-900 leading-tight">
@@ -1070,6 +1623,97 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                 <X className="w-6 h-6" />
               </button>
             </div>
+
+            {activeTerritory?.type === 'mixto' && (
+              <div>
+                <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
+                  Tipo de ubicación:
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFormDraft({
+                        ...formDraft,
+                        category: 'no_en_casa',
+                        initialStatus: 'no_en_casa',
+                      })
+                    }
+                    className={`p-2 rounded-xl border-2 font-extrabold text-xs cursor-pointer ${
+                      formDraft.category === 'no_en_casa'
+                        ? 'bg-amber-500 text-white border-amber-600'
+                        : 'bg-slate-50 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    🏠 No en Casa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFormDraft({
+                        ...formDraft,
+                        category: 'casa_rural',
+                        initialStatus: 'pendiente',
+                      })
+                    }
+                    className={`p-2 rounded-xl border-2 font-extrabold text-xs cursor-pointer ${
+                      formDraft.category === 'casa_rural'
+                        ? 'bg-blue-700 text-white border-blue-800'
+                        : 'bg-slate-50 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    🏡 Casa Rural
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {formDraft.category === 'casa_rural' && (
+              <div>
+                <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
+                  Estado inicial:
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        key: 'pendiente',
+                        label: '🏡 Pendiente',
+                        activeCls: 'bg-blue-700 text-white border-blue-800',
+                      },
+                      {
+                        key: 'no_en_casa',
+                        label: '🏠 No en casa',
+                        activeCls: 'bg-amber-500 text-white border-amber-600',
+                      },
+                      {
+                        key: 'atendido',
+                        label: '✅ Visitada',
+                        activeCls: 'bg-emerald-600 text-white border-emerald-700',
+                      },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      key={st.key}
+                      type="button"
+                      onClick={() =>
+                        setFormDraft({
+                          ...formDraft,
+                          initialStatus: st.key,
+                        })
+                      }
+                      className={`p-2 rounded-xl border-2 font-extrabold text-[11px] text-center cursor-pointer ${
+                        formDraft.initialStatus === st.key
+                          ? st.activeCls
+                          : 'bg-slate-50 text-slate-800 border-slate-200'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Selector de manzana solo visible al pulsar 'Cambiar' */}
             {isChangingBlock && territoryBlocks.length > 0 && (
@@ -1133,7 +1777,11 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
               </button>
               <button
                 type="submit"
-                className="w-2/3 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-sm shadow-md cursor-pointer"
+                className={`w-2/3 py-3 rounded-xl text-white font-black text-sm shadow-md cursor-pointer ${
+                  formDraft.category === 'casa_rural'
+                    ? 'bg-blue-700 hover:bg-blue-800'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
               >
                 Guardar
               </button>

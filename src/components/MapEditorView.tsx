@@ -23,6 +23,8 @@ import {
 import {
   Block,
   HousePoint,
+  HousePointCategory,
+  HousePointStatus,
   LatLngTuple,
   Territory,
   TerritoryType,
@@ -44,7 +46,11 @@ import {
 
 export interface MapEditorFocusRequest {
   territoryId?: string;
-  action?: 'edit_territory' | 'draw_block' | 'draw_territory';
+  action?:
+    | 'edit_territory'
+    | 'draw_block'
+    | 'draw_territory'
+    | 'manage_rural_houses';
   nonce: number;
 }
 
@@ -59,13 +65,38 @@ interface MapEditorViewProps {
   onSaveBlock: (updated: Block) => void;
   onCreateBlock: (newBlock: Block) => void;
   onDeleteBlock: (blockId: string) => void;
+  onAddHousePoint?: (point: {
+    territoryId: string;
+    blockId?: string;
+    blockCode?: string;
+    lat: number;
+    lng: number;
+    category: HousePointCategory;
+    initialStatus?: HousePointStatus;
+    label: string;
+    notes?: string;
+  }) => void;
+  onEditHousePoint?: (
+    pointId: string,
+    updates: {
+      label?: string;
+      notes?: string;
+      category?: HousePointCategory;
+      lat?: number;
+      lng?: number;
+      blockId?: string;
+      blockCode?: string;
+    }
+  ) => void;
+  onDeleteHousePoint?: (pointId: string) => void;
 }
 
 type EditorMode =
   | 'edit_territory'
   | 'edit_block'
   | 'draw_territory'
-  | 'draw_block';
+  | 'draw_block'
+  | 'manage_rural_houses';
 
 type VertexTool = 'mover_esquinas' | 'agregar_esquina' | 'borrar_esquina';
 
@@ -97,6 +128,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   onSaveBlock,
   onCreateBlock,
   onDeleteBlock,
+  onAddHousePoint,
+  onEditHousePoint,
+  onDeleteHousePoint,
 }) => {
   const sortedTerritories = useMemo(
     () => [...territories].sort((a, b) => a.number - b.number),
@@ -140,6 +174,15 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
   const [savedToast, setSavedToast] = useState<string>('');
   const [errorToast, setErrorToast] = useState<string>('');
+
+  // Estado para modo Casas Rurales
+  const [selectedRuralHouseId, setSelectedRuralHouseId] = useState<
+    string | null
+  >(null);
+  const [newRuralPinCoords, setNewRuralPinCoords] =
+    useState<LatLngTuple | null>(null);
+  const [ruralLabelDraft, setRuralLabelDraft] = useState<string>('');
+  const [ruralNotesDraft, setRuralNotesDraft] = useState<string>('');
 
   const draftPolygon = useMemo(
     () => (history.index >= 0 ? history.stack[history.index] ?? [] : []),
@@ -277,6 +320,23 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     return counts;
   }, [blocks]);
 
+  const ruralCountByTerritory = useMemo(() => {
+    const counts = new Map<string, number>();
+    const typeByTerr = new Map<string, TerritoryType>();
+    territories.forEach((t) => typeByTerr.set(t.id, t.type));
+    housePoints.forEach((hp) => {
+      const tType = typeByTerr.get(hp.territoryId);
+      const isRuralHouse =
+        tType === 'rural'
+          ? hp.category !== 'no_visitar'
+          : hp.category === 'casa_rural';
+      if (isRuralHouse) {
+        counts.set(hp.territoryId, (counts.get(hp.territoryId) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [housePoints, territories]);
+
   const filteredTerritories = useMemo(() => {
     const q = territoryFilterQuery.trim().toLowerCase();
     if (!q) return sortedTerritories;
@@ -377,6 +437,25 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     [blocksOfSelectedTerritory, selectedBlockId]
   );
 
+  const ruralHousesOfSelectedTerritory = useMemo(() => {
+    if (!selectedTerritory) return [];
+    return housePoints.filter(
+      (hp) =>
+        hp.territoryId === selectedTerritory.id &&
+        (selectedTerritory.type === 'rural'
+          ? hp.category !== 'no_visitar'
+          : hp.category === 'casa_rural')
+    );
+  }, [housePoints, selectedTerritory]);
+
+  const selectedRuralHouse = useMemo(
+    () =>
+      ruralHousesOfSelectedTerritory.find(
+        (hp) => hp.id === selectedRuralHouseId
+      ) || null,
+    [ruralHousesOfSelectedTerritory, selectedRuralHouseId]
+  );
+
   // Vértices candidatos para snapping magnético (excluye los del polígono actualmente en edición)
   const snapTargets = useMemo(() => {
     const targets: LatLngTuple[] = [];
@@ -435,10 +514,18 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       ? `edit_territory:${selectedTerritory?.id || 'none'}`
       : mode === 'edit_block'
       ? `edit_block:${selectedBlock?.id || 'none'}`
+      : mode === 'manage_rural_houses'
+      ? `manage_rural_houses:${selectedTerritory?.id || 'none'}`
       : mode;
 
   useEffect(() => {
-    if (mode === 'draw_territory' || mode === 'draw_block') return;
+    if (
+      mode === 'draw_territory' ||
+      mode === 'draw_block' ||
+      mode === 'manage_rural_houses'
+    ) {
+      return;
+    }
     if (loadedEntityKeyRef.current === activeEntityKey) return;
     const pending = pendingCreatedEntityRef.current;
     if (
@@ -687,6 +774,32 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     );
   };
 
+  const startManageRuralHouses = (
+    explicitTerr?: Territory | null,
+    skipDirtyConfirm = false
+  ) => {
+    const target = explicitTerr || selectedTerritory || sortedTerritories[0];
+    if (!target) {
+      showToast('Primero dibuja o selecciona un territorio.', true);
+      return;
+    }
+    if (!skipDirtyConfirm && !confirmLeaveDirtyIfNeeded()) return;
+    clearPreviewGraphics();
+    setIsPlacingPoints(false);
+    setIsDirty(false);
+    loadedEntityKeyRef.current = `manage_rural_houses:${target.id}`;
+    lastFittedKeyRef.current = '';
+    setSelectedTerritoryId(target.id);
+    setSelectedRuralHouseId(null);
+    setNewRuralPinCoords(null);
+    setRuralLabelDraft('');
+    setRuralNotesDraft('');
+    setMode('manage_rural_houses');
+    showToast(
+      `🏡 Marcando casas rurales en ${target.name}. Toca el mapa para ubicar una casa.`
+    );
+  };
+
   // Responder a solicitudes externas desde otras pestañas (ej. Territorios -> "+ Dibujar Manzana")
   useEffect(() => {
     if (!focusRequest || handledFocusNonceRef.current === focusRequest.nonce) {
@@ -709,6 +822,13 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           skipDirtyConfirm: true,
           fitParent: true,
         });
+      }
+      return;
+    }
+
+    if (focusRequest.action === 'manage_rural_houses') {
+      if (targetTerr) {
+        startManageRuralHouses(targetTerr, true);
       }
       return;
     }
@@ -822,9 +942,14 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     if (!map || isDrawingNew || isPlacingPoints) return;
     if (lastFittedKeyRef.current === activeEntityKey) return;
 
+    const ruralCoords = ruralHousesOfSelectedTerritory.map(
+      (hp): LatLngTuple => [hp.lat, hp.lng]
+    );
     const coords =
-      mode === 'edit_territory'
-        ? selectedTerritory?.polygon
+      mode === 'edit_territory' || mode === 'manage_rural_houses'
+        ? selectedTerritory?.polygon && selectedTerritory.polygon.length >= 2
+          ? selectedTerritory.polygon
+          : ruralCoords
         : selectedBlock?.polygon || selectedTerritory?.polygon;
 
     if (coords && coords.length >= 2) {
@@ -837,6 +962,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           maxZoom: mode === 'edit_block' ? 17 : 16,
         });
       }
+    } else if (coords && coords.length === 1) {
+      lastFittedKeyRef.current = activeEntityKey;
+      map.invalidateSize();
+      map.setView(coords[0], 16);
     }
   }, [
     activeEntityKey,
@@ -845,6 +974,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     isPlacingPoints,
     selectedTerritory,
     selectedBlock,
+    ruralHousesOfSelectedTerritory,
   ]);
 
   // Deshabilitar zoom por doble clic mientras trazamos puntos y cambiar cursor
@@ -860,9 +990,13 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     const el = mapContainerRef.current;
     if (el) {
       el.style.cursor =
-        isPlacingPoints || vertexTool === 'agregar_esquina' ? 'crosshair' : '';
+        isPlacingPoints ||
+        vertexTool === 'agregar_esquina' ||
+        mode === 'manage_rural_houses'
+          ? 'crosshair'
+          : '';
     }
-  }, [isPlacingPoints, vertexTool]);
+  }, [isPlacingPoints, vertexTool, mode]);
 
   // Ref de callbacks de mapa para listeners permanentes
   const mapActionsRef = useRef<{
@@ -881,6 +1015,18 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     onClick: (e: L.LeafletMouseEvent) => {
       const map = mapRef.current;
       if (!map) return;
+
+      if (modeRef.current === 'manage_rural_houses') {
+        const coords: LatLngTuple = [
+          roundCoord(e.latlng.lat),
+          roundCoord(e.latlng.lng),
+        ];
+        setSelectedRuralHouseId(null);
+        setNewRuralPinCoords(coords);
+        setRuralLabelDraft('');
+        setRuralNotesDraft('');
+        return;
+      }
 
       const useSnap = snapEnabledRef.current && !altPressedRef.current;
       const snapped = useSnap
@@ -1099,12 +1245,15 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       if (isCurrentlyEditingThis || t.polygon.length < 3) return;
 
       const isSelectedParent =
-        (mode === 'edit_block' || mode === 'draw_block') &&
+        (mode === 'edit_block' ||
+          mode === 'draw_block' ||
+          mode === 'manage_rural_houses') &&
         t.id === activeParentTerritoryId;
 
       const canClickToSelectTerritory =
         !isPlacingPoints &&
         !isDrawingNew &&
+        mode !== 'manage_rural_houses' &&
         !isSelectedParent &&
         vertexTool === 'mover_esquinas';
 
@@ -1148,7 +1297,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       if (isCurrentlyEditingThis || b.polygon.length < 3) return;
 
       const canClickToSelectBlock =
-        !isPlacingPoints && !isDrawingNew && vertexTool === 'mover_esquinas';
+        !isPlacingPoints &&
+        !isDrawingNew &&
+        mode !== 'manage_rural_houses' &&
+        vertexTool === 'mover_esquinas';
 
       const poly = L.polygon(b.polygon, {
         color: '#34d399',
@@ -1178,7 +1330,104 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       L.marker(centroid, { icon: label, interactive: false }).addTo(group);
     });
 
-    // 3. Puntos de casas opcionales de solo lectura
+    // 3. Modo Casas Rurales: pines interactivos + pin borrador + NO VISITAR de referencia
+    if (mode === 'manage_rural_houses' && selectedTerritory) {
+      housePoints
+        .filter(
+          (hp) =>
+            hp.territoryId === selectedTerritory.id &&
+            hp.category === 'no_visitar' &&
+            Number.isFinite(hp.lat) &&
+            Number.isFinite(hp.lng)
+        )
+        .forEach((hp) => {
+          const nvIcon = L.divIcon({
+            className: 'custom-editor-nv-pin',
+            html: `<div title="${escapeHtml(
+              `NO VISITAR: ${hp.label}`
+            )}" style="width:20px;height:20px;border-radius:999px;background:#dc2626;color:#fff;border:2px solid #fff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,0.55);pointer-events:none;">!</div>`,
+            iconSize: [20, 20],
+            iconAnchor: [10, 10],
+          });
+          L.marker([hp.lat, hp.lng], {
+            icon: nvIcon,
+            interactive: false,
+          }).addTo(group);
+        });
+
+      ruralHousesOfSelectedTerritory.forEach((hp, idx) => {
+        if (!Number.isFinite(hp.lat) || !Number.isFinite(hp.lng)) return;
+        const isSelectedPin = hp.id === selectedRuralHouseId;
+        const bg =
+          hp.status === 'atendido'
+            ? '#16a34a'
+            : hp.status === 'no_en_casa'
+            ? '#f97316'
+            : '#2563eb';
+        const labelText =
+          hp.status === 'atendido'
+            ? '✓'
+            : String(hp.seqNumber ?? idx + 1);
+        const halo = isSelectedPin
+          ? 'box-shadow:0 0 0 4px #facc15,0 4px 12px rgba(0,0,0,0.7);transform:scale(1.18);'
+          : 'box-shadow:0 2px 6px rgba(0,0,0,0.6);';
+
+        const ruralIcon = L.divIcon({
+          className: 'custom-editor-rural-pin',
+          html: `<div title="${escapeHtml(
+            `${hp.shortCode ? `[${hp.shortCode}] ` : ''}${hp.label}`
+          )}" style="width:24px;height:24px;border-radius:999px;background:${bg};color:#ffffff;border:2px solid #ffffff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;${halo}cursor:${
+            isSelectedPin ? 'grab' : 'pointer'
+          };">${labelText}</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+
+        const m = L.marker([hp.lat, hp.lng], {
+          icon: ruralIcon,
+          draggable: isSelectedPin && Boolean(onEditHousePoint),
+        }).addTo(group);
+
+        m.on('click', (e: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(e);
+          setNewRuralPinCoords(null);
+          setSelectedRuralHouseId(hp.id);
+          setRuralLabelDraft(hp.label);
+          setRuralNotesDraft(hp.notes || '');
+        });
+
+        if (isSelectedPin && onEditHousePoint) {
+          m.on('dragend', () => {
+            const pos = m.getLatLng();
+            onEditHousePoint(hp.id, {
+              lat: roundCoord(pos.lat),
+              lng: roundCoord(pos.lng),
+            });
+            showToast('✅ Posición de casa actualizada.');
+          });
+        }
+      });
+
+      if (newRuralPinCoords) {
+        const draftPinIcon = L.divIcon({
+          className: 'custom-editor-rural-draft',
+          html: `<div style="width:26px;height:26px;border-radius:999px;background:#f59e0b;color:#0f172a;border:3px solid #ffffff;font-weight:900;font-size:14px;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 4px rgba(245,158,11,0.45),0 4px 12px rgba(0,0,0,0.7);cursor:grab;">+</div>`,
+          iconSize: [26, 26],
+          iconAnchor: [13, 13],
+        });
+        const draftMarker = L.marker(newRuralPinCoords, {
+          icon: draftPinIcon,
+          draggable: true,
+        }).addTo(group);
+        draftMarker.on('dragend', () => {
+          const pos = draftMarker.getLatLng();
+          setNewRuralPinCoords([roundCoord(pos.lat), roundCoord(pos.lng)]);
+        });
+      }
+      return;
+    }
+
+    // 3b. Puntos de casas opcionales de solo lectura
     if (showHousePoints && parentIdForBlocks) {
       housePoints
         .filter(
@@ -1460,6 +1709,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     isDrawingNew,
     isDirty,
     history,
+    ruralHousesOfSelectedTerritory,
+    selectedRuralHouseId,
+    newRuralPinCoords,
   ]);
 
   const handleFitSelectedOnMap = () => {
@@ -1653,12 +1905,65 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       id: res.territory.id,
     };
     const nextTerrList = [...sortedTerritories, res.territory];
+    if (res.territory.type === 'rural') {
+      startManageRuralHouses(res.territory, true);
+      showToast(
+        `✅ ${res.territory.name} guardado. Toca en el mapa para marcar cada casa rural.`
+      );
+      return;
+    }
     startDrawBlock(res.territory, nextTerrList, [], {
       skipDirtyConfirm: true,
     });
     showToast(
       `✅ ${res.territory.name} guardado. Toca en el mapa para dibujar la Manzana ${res.territory.number}A.`
     );
+  };
+
+  const handleSaveNewRuralHouse = () => {
+    if (!selectedTerritory || !newRuralPinCoords || !onAddHousePoint) return;
+    const nextNum = ruralHousesOfSelectedTerritory.length + 1;
+    const label = ruralLabelDraft.trim() || `Casa Rural #${nextNum}`;
+    onAddHousePoint({
+      territoryId: selectedTerritory.id,
+      lat: newRuralPinCoords[0],
+      lng: newRuralPinCoords[1],
+      category: 'casa_rural',
+      initialStatus: 'pendiente',
+      label,
+      notes: ruralNotesDraft.trim() || undefined,
+    });
+    setNewRuralPinCoords(null);
+    setRuralLabelDraft('');
+    setRuralNotesDraft('');
+    showToast(`✅ Casa rural "${label}" agregada.`);
+  };
+
+  const handleSaveEditedRuralHouse = () => {
+    if (!selectedRuralHouse || !onEditHousePoint) return;
+    onEditHousePoint(selectedRuralHouse.id, {
+      label: ruralLabelDraft.trim() || selectedRuralHouse.label,
+      notes: ruralNotesDraft,
+    });
+    showToast('✅ Cambios guardados en la casa rural.');
+  };
+
+  const handleDeleteRuralHouse = (hp: HousePoint) => {
+    if (!onDeleteHousePoint) return;
+    if (
+      !window.confirm(
+        `¿Eliminar "${hp.label}" (${hp.shortCode || 'Casa rural'})?`
+      )
+    ) {
+      return;
+    }
+    onDeleteHousePoint(hp.id);
+    if (selectedRuralHouseId === hp.id) {
+      setSelectedRuralHouseId(null);
+      setRuralLabelDraft('');
+      setRuralNotesDraft('');
+    }
+    showToast('🗑️ Casa rural eliminada.');
   };
 
   const handleSaveBlockAndDrawAnother = () => {
@@ -1705,6 +2010,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   const handleDiscardChanges = () => {
     if (mode === 'draw_territory' || mode === 'draw_block') {
       handleCancelDrawing();
+      return;
+    }
+    if (mode === 'manage_rural_houses') {
       return;
     }
     hydrateFromEntity(mode, selectedTerritory, selectedBlock);
@@ -1842,6 +2150,11 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           label: 'Editando Manzana',
           cls: 'bg-amber-400 text-slate-950',
         };
+      case 'manage_rural_houses':
+        return {
+          label: 'Marcando Casas Rurales',
+          cls: 'bg-indigo-500 text-white',
+        };
       default:
         return {
           label: 'Editando Territorio',
@@ -1881,7 +2194,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-300 truncate">
-              {isPlacingPoints
+              {mode === 'manage_rural_houses'
+                ? 'Toca cualquier lugar del mapa para ubicar una casa rural, o toca un pin existente para editarlo o moverlo.'
+                : isPlacingPoints
                 ? 'Toca en el mapa para ir marcando cada esquina; toca el punto 1 (verde) o doble clic para cerrar.'
                 : 'Arrastra las esquinas amarillas o los círculos azules (+) para ajustar bordes con precisión.'}
             </p>
@@ -1909,6 +2224,22 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             <Plus className="w-3.5 h-3.5" />
             + Dibujar Manzana
           </button>
+
+          {onAddHousePoint && (
+            <button
+              type="button"
+              disabled={!selectedTerritory}
+              onClick={() => startManageRuralHouses(selectedTerritory)}
+              className={`px-3 py-1.5 rounded-xl font-extrabold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                mode === 'manage_rural_houses'
+                  ? 'bg-indigo-500 text-white ring-2 ring-white'
+                  : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5" />
+              🏡 Casas Rurales ({ruralHousesOfSelectedTerritory.length})
+            </button>
+          )}
 
           <button
             type="button"
@@ -2020,7 +2351,21 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                     if (!confirmLeaveDirtyIfNeeded()) return;
                     clearPreviewGraphics();
                     setIsPlacingPoints(false);
-                    setMode('edit_territory');
+                    setSelectedRuralHouseId(null);
+                    setNewRuralPinCoords(null);
+                    setRuralLabelDraft('');
+                    setRuralNotesDraft('');
+                    const nextTerr = sortedTerritories.find(
+                      (t) => t.id === nextId
+                    );
+                    if (
+                      mode === 'manage_rural_houses' &&
+                      (nextTerr?.type === 'rural' || nextTerr?.type === 'mixto')
+                    ) {
+                      setMode('manage_rural_houses');
+                    } else {
+                      setMode('edit_territory');
+                    }
                     setSelectedTerritoryId(nextId);
                     const firstBlock = blocks
                       .filter((b) => b.territoryId === nextId)
@@ -2037,12 +2382,21 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                         Seleccionar resultado ({filteredTerritories.length})...
                       </option>
                     )}
-                  {filteredTerritories.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      #{t.number} — {t.name} ({blockCountByTerritory.get(t.id) || 0}{' '}
-                      mz)
-                    </option>
-                  ))}
+                  {filteredTerritories.map((t) => {
+                    const mzCount = blockCountByTerritory.get(t.id) || 0;
+                    const rCount = ruralCountByTerritory.get(t.id) || 0;
+                    const countLabel =
+                      t.type === 'rural'
+                        ? `${rCount} casas`
+                        : t.type === 'mixto'
+                        ? `${mzCount} mz · ${rCount} casas`
+                        : `${mzCount} mz`;
+                    return (
+                      <option key={t.id} value={t.id}>
+                        #{t.number} — {t.name} ({countLabel})
+                      </option>
+                    );
+                  })}
                 </select>
 
                 {selectedTerritory && (
@@ -2064,150 +2418,448 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                     >
                       ✏️ Borde territorio
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => startDrawBlock(selectedTerritory)}
-                      className="py-2 px-2.5 rounded-lg font-extrabold text-xs bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer transition inline-flex items-center justify-center gap-1"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Dibujar manzana
-                    </button>
+                    {selectedTerritory.type === 'rural' && onAddHousePoint ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          startManageRuralHouses(selectedTerritory)
+                        }
+                        className={`py-2 px-2.5 rounded-lg font-extrabold text-xs border cursor-pointer transition inline-flex items-center justify-center gap-1 ${
+                          mode === 'manage_rural_houses'
+                            ? 'bg-indigo-600 text-white border-indigo-700 shadow-2xs'
+                            : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-300'
+                        }`}
+                      >
+                        <Home className="w-3.5 h-3.5" />
+                        Casas ({ruralHousesOfSelectedTerritory.length})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => startDrawBlock(selectedTerritory)}
+                        className="py-2 px-2.5 rounded-lg font-extrabold text-xs bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer transition inline-flex items-center justify-center gap-1"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Dibujar manzana
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
             )
           )}
 
-          {/* SECCIÓN 2: MANZANAS DEL TERRITORIO SELECCIONADO (siempre visible) */}
-          {mode !== 'draw_territory' && selectedTerritory && (
-            <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-extrabold uppercase text-slate-700">
-                  Manzanas ({blocksOfSelectedTerritory.length})
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => startDrawBlock(selectedTerritory)}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                    title="Dibujar tocando las esquinas en el mapa"
-                  >
-                    <PenTool className="w-3 h-3" />
-                    + Dibujar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      startDrawBlock(selectedTerritory, undefined, undefined, {
-                        useQuickBox: true,
-                      })
-                    }
-                    className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                    title="Insertar rectángulo rápido de 4 esquinas para ajustar"
-                  >
-                    <Square className="w-3 h-3" />
-                    + Caja
-                  </button>
+          {/* SECCIÓN 2: MANZANAS / CASAS RURALES DEL TERRITORIO SELECCIONADO */}
+          {mode !== 'draw_territory' &&
+            mode !== 'manage_rural_houses' &&
+            selectedTerritory &&
+            selectedTerritory.type === 'rural' && (
+              <div className="bg-white p-3.5 rounded-xl border border-indigo-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase text-indigo-950 flex items-center gap-1.5">
+                    <Home className="w-3.5 h-3.5 text-indigo-600" />
+                    Casas Rurales ({ruralHousesOfSelectedTerritory.length})
+                  </span>
+                  {onAddHousePoint && (
+                    <button
+                      type="button"
+                      onClick={() => startManageRuralHouses(selectedTerritory)}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Marcar en mapa
+                    </button>
+                  )}
                 </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Territorio rural por ubicaciones individuales. Pulsa{' '}
+                  <strong>Marcar en mapa</strong> para agregar, mover o editar
+                  las casas.
+                </p>
               </div>
+            )}
 
-              {blocksOfSelectedTerritory.length === 0 ? (
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-center space-y-2">
-                  <div className="text-xs font-bold text-amber-950">
-                    Este territorio aún no tiene manzanas.
+          {mode !== 'draw_territory' &&
+            mode !== 'manage_rural_houses' &&
+            selectedTerritory &&
+            selectedTerritory.type !== 'rural' && (
+              <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase text-slate-700">
+                    Manzanas ({blocksOfSelectedTerritory.length})
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => startDrawBlock(selectedTerritory)}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      title="Dibujar tocando las esquinas en el mapa"
+                    >
+                      <PenTool className="w-3 h-3" />
+                      + Dibujar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startDrawBlock(
+                          selectedTerritory,
+                          undefined,
+                          undefined,
+                          {
+                            useQuickBox: true,
+                          }
+                        )
+                      }
+                      className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      title="Insertar rectángulo rápido de 4 esquinas para ajustar"
+                    >
+                      <Square className="w-3 h-3" />
+                      + Caja
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => startDrawBlock(selectedTerritory)}
-                    className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Dibujar primera manzana ({selectedTerritory.number}A)
-                  </button>
                 </div>
-              ) : (
-                <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
-                  {blocksOfSelectedTerritory.map((b) => {
-                    const isActive =
-                      mode === 'edit_block' && b.id === selectedBlockId;
-                    const statusDot =
-                      b.status === 'completada'
-                        ? 'bg-emerald-500'
-                        : b.status === 'en_progreso'
-                        ? 'bg-amber-500'
-                        : 'bg-blue-500';
-                    return (
-                      <div
-                        key={b.id}
-                        className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition ${
-                          isActive
-                            ? 'bg-amber-50 border-amber-400 shadow-2xs'
-                            : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isActive) return;
-                            if (!confirmLeaveDirtyIfNeeded()) return;
-                            clearPreviewGraphics();
-                            setIsPlacingPoints(false);
-                            setMode('edit_block');
-                            setSelectedBlockId(b.id);
-                          }}
-                          className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
-                        >
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`}
-                          />
-                          <span className="font-black text-slate-900 shrink-0">
-                            {b.code}
-                          </span>
-                          <span className="text-slate-600 truncate">
-                            {b.name}
-                          </span>
-                          <span className="text-[10px] text-slate-400 font-semibold shrink-0">
-                            ({b.polygon.length})
-                          </span>
-                        </button>
 
-                        <div className="flex items-center gap-1 shrink-0">
+                {blocksOfSelectedTerritory.length === 0 ? (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-center space-y-2">
+                    <div className="text-xs font-bold text-amber-950">
+                      Este territorio aún no tiene manzanas.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => startDrawBlock(selectedTerritory)}
+                      className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs inline-flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Dibujar primera manzana ({selectedTerritory.number}A)
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
+                    {blocksOfSelectedTerritory.map((b) => {
+                      const isActive =
+                        mode === 'edit_block' && b.id === selectedBlockId;
+                      const statusDot =
+                        b.status === 'completada'
+                          ? 'bg-emerald-500'
+                          : b.status === 'en_progreso'
+                          ? 'bg-amber-500'
+                          : 'bg-blue-500';
+                      return (
+                        <div
+                          key={b.id}
+                          className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition ${
+                            isActive
+                              ? 'bg-amber-50 border-amber-400 shadow-2xs'
+                              : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
+                          }`}
+                        >
                           <button
                             type="button"
                             onClick={() => {
-                              if (!isActive && !confirmLeaveDirtyIfNeeded()) {
-                                return;
-                              }
+                              if (isActive) return;
+                              if (!confirmLeaveDirtyIfNeeded()) return;
                               clearPreviewGraphics();
                               setIsPlacingPoints(false);
                               setMode('edit_block');
                               setSelectedBlockId(b.id);
-                              if (mapRef.current && b.polygon.length >= 2) {
-                                mapRef.current.fitBounds(
-                                  L.latLngBounds(b.polygon),
-                                  { padding: [42, 42], maxZoom: 18 }
-                                );
-                              }
                             }}
-                            title="Acercar en mapa"
-                            className="p-1 rounded-md hover:bg-white text-blue-700 cursor-pointer"
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                           >
-                            <MapPin className="w-3.5 h-3.5" />
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`}
+                            />
+                            <span className="font-black text-slate-900 shrink-0">
+                              {b.code}
+                            </span>
+                            <span className="text-slate-600 truncate">
+                              {b.name}
+                            </span>
+                            <span className="text-[10px] text-slate-400 font-semibold shrink-0">
+                              ({b.polygon.length})
+                            </span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteBlock(b)}
-                            title={`Eliminar manzana ${b.code}`}
-                            className="p-1 rounded-md hover:bg-red-100 text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!isActive && !confirmLeaveDirtyIfNeeded()) {
+                                  return;
+                                }
+                                clearPreviewGraphics();
+                                setIsPlacingPoints(false);
+                                setMode('edit_block');
+                                setSelectedBlockId(b.id);
+                                if (mapRef.current && b.polygon.length >= 2) {
+                                  mapRef.current.fitBounds(
+                                    L.latLngBounds(b.polygon),
+                                    { padding: [42, 42], maxZoom: 18 }
+                                  );
+                                }
+                              }}
+                              title="Acercar en mapa"
+                              className="p-1 rounded-md hover:bg-white text-blue-700 cursor-pointer"
+                            >
+                              <MapPin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBlock(b)}
+                              title={`Eliminar manzana ${b.code}`}
+                              className="p-1 rounded-md hover:bg-red-100 text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedTerritory.type === 'mixto' && onAddHousePoint && (
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-indigo-900">
+                      🏡 Casas Rurales ({ruralHousesOfSelectedTerritory.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => startManageRuralHouses(selectedTerritory)}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-[11px] cursor-pointer"
+                    >
+                      Gestionar casas
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+          {/* SECCIÓN 2B: PANEL DE CASAS RURALES */}
+          {mode === 'manage_rural_houses' && selectedTerritory && (
+            <div className="space-y-3">
+              <div className="p-3 rounded-xl bg-indigo-50 border-2 border-indigo-200 text-indigo-950 text-xs space-y-1">
+                <div className="font-black flex items-center justify-between gap-2">
+                  <span>🏡 Casas Rurales — {selectedTerritory.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewRuralPinCoords(null);
+                      setSelectedRuralHouseId(null);
+                      setMode('edit_territory');
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white border border-indigo-300 text-indigo-900 font-bold text-[11px] cursor-pointer"
+                  >
+                    Volver a bordes
+                  </button>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  Toca cualquier punto del mapa para marcar una nueva casa
+                  rural, o toca un pin existente para editarlo, arrastrarlo o
+                  eliminarlo.
+                </p>
+              </div>
+
+              {newRuralPinCoords && (
+                <div className="bg-white p-3.5 rounded-xl border-2 border-amber-400 space-y-2.5 shadow-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-black uppercase text-amber-900">
+                      + Nueva Casa Rural
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {newRuralPinCoords[0].toFixed(5)},{' '}
+                      {newRuralPinCoords[1].toFixed(5)}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={ruralLabelDraft}
+                    onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    placeholder={`Ej. Tranquera roja (o Casa Rural #${
+                      ruralHousesOfSelectedTerritory.length + 1
+                    })`}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={ruralNotesDraft}
+                    onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    placeholder="Nota / referencia opcional..."
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewRuralPinCoords(null);
+                        setRuralLabelDraft('');
+                        setRuralNotesDraft('');
+                      }}
+                      className="w-1/3 py-2 rounded-lg border border-slate-300 text-slate-700 font-bold text-xs cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveNewRuralHouse}
+                      className="w-2/3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs cursor-pointer"
+                    >
+                      Guardar Casa
+                    </button>
+                  </div>
                 </div>
               )}
+
+              {selectedRuralHouse && !newRuralPinCoords && (
+                <div className="bg-white p-3.5 rounded-xl border-2 border-blue-400 space-y-2.5 shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black uppercase text-blue-900">
+                      Editar {selectedRuralHouse.shortCode || 'Casa Rural'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedRuralHouseId(null);
+                        setRuralLabelDraft('');
+                        setRuralNotesDraft('');
+                      }}
+                      className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-blue-800 bg-blue-50 px-2.5 py-1 rounded-lg font-semibold">
+                    Arrastra el pin seleccionado en el mapa para ajustar su
+                    ubicación GPS.
+                  </p>
+                  <input
+                    type="text"
+                    value={ruralLabelDraft}
+                    onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={ruralNotesDraft}
+                    onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    placeholder="Nota / referencia opcional..."
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                  />
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleSaveEditedRuralHouse}
+                      className="flex-1 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-black text-xs cursor-pointer"
+                    >
+                      Guardar cambios
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mapRef.current?.setView(
+                          [selectedRuralHouse.lat, selectedRuralHouse.lng],
+                          17
+                        )
+                      }
+                      title="Acercar en mapa"
+                      className="px-2.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs cursor-pointer"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                    </button>
+                    {onDeleteHousePoint && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDeleteRuralHouse(selectedRuralHouse)
+                        }
+                        title="Eliminar casa"
+                        className="px-2.5 py-2 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold text-xs cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2">
+                <div className="text-xs font-extrabold uppercase text-slate-700">
+                  Lista de Ubicaciones ({ruralHousesOfSelectedTerritory.length})
+                </div>
+                {ruralHousesOfSelectedTerritory.length === 0 ? (
+                  <div className="text-xs text-slate-500 text-center py-4">
+                    Aún no hay casas marcadas. Toca cualquier lugar del mapa
+                    para marcar la primera.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                    {ruralHousesOfSelectedTerritory.map((hp, idx) => {
+                      const isSel = hp.id === selectedRuralHouseId;
+                      const dotCls =
+                        hp.status === 'atendido'
+                          ? 'bg-emerald-500'
+                          : hp.status === 'no_en_casa'
+                          ? 'bg-amber-500'
+                          : 'bg-blue-600';
+                      return (
+                        <div
+                          key={hp.id}
+                          className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition ${
+                            isSel
+                              ? 'bg-amber-50 border-amber-400 shadow-2xs'
+                              : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewRuralPinCoords(null);
+                              setSelectedRuralHouseId(hp.id);
+                              setRuralLabelDraft(hp.label);
+                              setRuralNotesDraft(hp.notes || '');
+                              mapRef.current?.setView([hp.lat, hp.lng], 17);
+                            }}
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`}
+                            />
+                            <span className="font-black text-slate-900 shrink-0">
+                              #{hp.shortCode || hp.seqNumber || idx + 1}
+                            </span>
+                            <span className="text-slate-700 truncate font-semibold">
+                              {hp.label}
+                            </span>
+                          </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                mapRef.current?.setView([hp.lat, hp.lng], 17)
+                              }
+                              title="Acercar en mapa"
+                              className="p-1 rounded-md hover:bg-white text-blue-700 cursor-pointer"
+                            >
+                              <MapPin className="w-3.5 h-3.5" />
+                            </button>
+                            {onDeleteHousePoint && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteRuralHouse(hp)}
+                                title="Eliminar casa"
+                                className="p-1 rounded-md hover:bg-red-100 text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -2561,7 +3213,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                       className="w-full py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition"
                     >
                       <Plus className="w-4 h-4" />
-                      Guardar y dibujar manzanas
+                      {draftTerritoryType === 'rural'
+                        ? 'Guardar y marcar Casas Rurales'
+                        : 'Guardar y dibujar manzanas'}
                     </button>
                   )}
 
@@ -2821,12 +3475,15 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
               {modeBadge.label}:{' '}
-              {isEditingBlock
+              {mode === 'manage_rural_houses'
+                ? `${selectedTerritory?.name || 'Territorio'} (${
+                    ruralHousesOfSelectedTerritory.length
+                  } casas)`
+                : isEditingBlock
                 ? draftCodeOrNumber
                   ? `Manzana ${draftCodeOrNumber}`
                   : 'Sin código'
-                : draftName || 'Sin selección'}{' '}
-              ({draftPolygon.length} pts)
+                : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
             </span>
           </div>
         </div>

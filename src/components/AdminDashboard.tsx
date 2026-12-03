@@ -44,6 +44,8 @@ import {
   Block,
   ConductorUser,
   HousePoint,
+  HousePointCategory,
+  HousePointStatus,
   MeetingLocation,
   PushNotificationTemplate,
   ScheduleSlot,
@@ -93,10 +95,7 @@ import { MapEditorFocusRequest, MapEditorView } from './MapEditorView';
 import { HelpCenterModal } from './HelpCenterModal';
 import { compareBlockCodes } from '../services/mapGeometry';
 import { isHashedPin } from '../services/pinSecurity';
-import {
-  getCongregationCoverageSummary,
-  getSuggestedPriorityTerritories,
-} from '../services/territoryAnalytics';
+import { getCongregationCoverageSummary } from '../services/territoryAnalytics';
 
 /** Mueve la fecha a la próxima ocurrencia (desde la fecha actual) del día de semana elegido */
 function shiftDateToDayOfWeek(iso: string, targetDay: string): string {
@@ -139,6 +138,30 @@ interface AdminDashboardProps {
   onSaveBlock: (b: Block) => void;
   onCreateBlock: (b: Block) => void;
   onDeleteBlock: (blockId: string) => void;
+  onAddHousePoint?: (point: {
+    territoryId: string;
+    blockId?: string;
+    blockCode?: string;
+    lat: number;
+    lng: number;
+    category: HousePointCategory;
+    initialStatus?: HousePointStatus;
+    label: string;
+    notes?: string;
+  }) => void;
+  onEditHousePoint?: (
+    pointId: string,
+    updates: {
+      label?: string;
+      notes?: string;
+      category?: HousePointCategory;
+      lat?: number;
+      lng?: number;
+      blockId?: string;
+      blockCode?: string;
+    }
+  ) => void;
+  onDeleteHousePoint?: (pointId: string) => void;
   onUpdateNotificationTemplate: (updated: PushNotificationTemplate) => void;
   onSendPushNotificationToConductor: (params: {
     conductorId: string;
@@ -179,6 +202,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onSaveBlock,
   onCreateBlock,
   onDeleteBlock,
+  onAddHousePoint,
+  onEditHousePoint,
+  onDeleteHousePoint,
   onUpdateNotificationTemplate,
   onSendPushNotificationToConductor,
   onCompleteWholeTerritory,
@@ -314,7 +340,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const openMapEditor = (
     territoryId?: string,
-    action: 'edit_territory' | 'draw_block' | 'draw_territory' = 'edit_territory'
+    action:
+      | 'edit_territory'
+      | 'draw_block'
+      | 'draw_territory'
+      | 'manage_rural_houses' = 'edit_territory'
   ) => {
     setEditorFocusRequest({
       territoryId,
@@ -646,11 +676,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const coverageSummary = useMemo(
     () => getCongregationCoverageSummary(db),
     [db]
-  );
-
-  const suggestedTerritories = useMemo(
-    () => getSuggestedPriorityTerritories(db, selectedTerritoryIds, 5),
-    [db, selectedTerritoryIds]
   );
 
   const handleSelectTerritoryForSlot = (id: string) => {
@@ -1654,34 +1679,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       })}
                   </select>
                 </div>
-                {suggestedTerritories.length > 0 && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-extrabold text-slate-600 inline-flex items-center gap-1">
-                      <Sparkles className="w-3 h-3 text-amber-600" />
-                      Sugeridos por prioridad:
-                    </span>
-                    {suggestedTerritories.map(({ territory, health }) => (
-                      <button
-                        key={territory.id}
-                        type="button"
-                        onClick={() =>
-                          handleSelectTerritoryForSlot(territory.id)
-                        }
-                        className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition"
-                        title={`Agregar ${territory.name} (${health.reason})`}
-                      >
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: health.colorHex }}
-                        />
-                        <span>+ {territory.name}</span>
-                        <span className="text-amber-800 font-bold">
-                          · {health.reason}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
                 {selectedTerritoryIds.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     {selectedTerritoryIds.map((id) => {
@@ -2770,7 +2767,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       );
                       const tNotAtHome = db.housePoints.filter(
                         (p) =>
-                          p.territoryId === t.id && p.status === 'no_en_casa'
+                          p.territoryId === t.id &&
+                          p.status === 'no_en_casa' &&
+                          p.category !== 'casa_rural' &&
+                          t.type !== 'rural'
+                      );
+                      const tRuralHouses = db.housePoints.filter((p) =>
+                        t.type === 'rural'
+                          ? p.territoryId === t.id && p.category !== 'no_visitar'
+                          : p.territoryId === t.id && p.category === 'casa_rural'
+                      );
+                      const doneRuralHouses = tRuralHouses.filter(
+                        (p) => p.status === 'atendido'
                       );
                       const tNoVisitar = db.housePoints.filter(
                         (p) =>
@@ -3039,6 +3047,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               + Dibujar Manzana
                             </button>
 
+                            {(t.type === 'rural' || t.type === 'mixto') && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openMapEditor(t.id, 'manage_rural_houses')
+                                }
+                                className="flex-1 min-w-[140px] py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+                              >
+                                🏡 Marcar casas
+                              </button>
+                            )}
+
                             {t.status !== 'completado' && (
                               <button
                                 type="button"
@@ -3159,6 +3179,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   </div>
                                 )}
 
+                                {(t.type === 'rural' ||
+                                  (t.type === 'mixto' &&
+                                    tRuralHouses.length > 0)) && (
+                                  <span className="px-2 py-1 rounded-lg bg-blue-100 text-blue-900 text-xs font-extrabold">
+                                    🏡 Casas: {doneRuralHouses.length}/
+                                    {tRuralHouses.length}
+                                  </span>
+                                )}
+
                                 {tNotAtHome.length > 0 && (
                                   <span className="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-xs font-extrabold">
                                     🏠 {tNotAtHome.length}
@@ -3169,6 +3198,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <span className="px-2 py-1 rounded-lg bg-red-100 text-red-900 text-xs font-extrabold">
                                     🛑 {tNoVisitar.length}
                                   </span>
+                                )}
+
+                                {(t.type === 'rural' || t.type === 'mixto') && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openMapEditor(t.id, 'manage_rural_houses')
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+                                  >
+                                    Marcar casas
+                                  </button>
                                 )}
 
                                 <button
@@ -3282,6 +3323,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 {lastCompletedDate || 'Aún no registrado'}
                               </strong>
                             </div>
+                            {(t.type === 'rural' ||
+                              (t.type === 'mixto' &&
+                                tRuralHouses.length > 0)) && (
+                              <div>
+                                • Casas rurales:{' '}
+                                <strong className="text-blue-800">
+                                  {doneRuralHouses.length}/{tRuralHouses.length}
+                                </strong>
+                              </div>
+                            )}
                             <div>
                               • Manzanas completadas:{' '}
                               <strong>
@@ -3482,6 +3533,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           onSaveBlock={onSaveBlock}
           onCreateBlock={onCreateBlock}
           onDeleteBlock={onDeleteBlock}
+          onAddHousePoint={onAddHousePoint}
+          onEditHousePoint={onEditHousePoint}
+          onDeleteHousePoint={onDeleteHousePoint}
         />
       )}
 

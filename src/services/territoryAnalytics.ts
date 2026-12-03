@@ -107,6 +107,13 @@ export function getTerritoryHealth(
     const d = b.completedAt || b.lastCompletedAt || b.lastWorkedAt;
     if (d) workedDates.push(d.slice(0, 10));
   });
+  db.housePoints
+    .filter((p) => p.territoryId === t.id && p.category === 'casa_rural')
+    .forEach((p) => {
+      p.attempts?.forEach((att) => {
+        if (att.date) workedDates.push(att.date.slice(0, 10));
+      });
+    });
   const lastWorkedAt =
     workedDates.length > 0
       ? workedDates.sort((a, b) => b.localeCompare(a))[0]

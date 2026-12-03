@@ -387,6 +387,7 @@ export const App: React.FC = () => {
       lat: number;
       lng: number;
       category: HousePointCategory;
+      initialStatus?: HousePointStatus;
       label: string;
       notes?: string;
     },
@@ -397,8 +398,23 @@ export const App: React.FC = () => {
     const todayStr = getLocalTodayIso(nowDate);
     const { time, timeOfDay } = getLocalTimeOfDay(nowDate);
     const safeCategory: HousePointCategory =
-      recordedByRole === 'publicador' ? 'no_en_casa' : pointData.category;
+      recordedByRole === 'publicador'
+        ? pointData.category === 'casa_rural'
+          ? 'casa_rural'
+          : 'no_en_casa'
+        : pointData.category;
     const isPermanent = safeCategory === 'no_visitar';
+
+    const initialStatus: HousePointStatus = isPermanent
+      ? 'permanente'
+      : safeCategory === 'casa_rural'
+      ? pointData.initialStatus ?? 'pendiente'
+      : 'no_en_casa';
+
+    const initialAttempts: HousePoint['attempts'] =
+      initialStatus === 'atendido' || initialStatus === 'no_en_casa'
+        ? [{ date: todayStr, time, timeOfDay, outcome: initialStatus }]
+        : [];
 
     const { seqNumber, shortCode } = generateHouseShortCode(
       db,
@@ -415,7 +431,7 @@ export const App: React.FC = () => {
       lat: pointData.lat,
       lng: pointData.lng,
       category: safeCategory,
-      status: isPermanent ? 'permanente' : 'no_en_casa',
+      status: initialStatus,
       label: pointData.label?.trim() ? pointData.label : `#${shortCode}`,
       notes: pointData.notes,
       seqNumber,
@@ -423,9 +439,7 @@ export const App: React.FC = () => {
       recordedByRole,
       createdAt: now,
       updatedAt: now,
-      attempts: isPermanent
-        ? []
-        : [{ date: todayStr, time, timeOfDay, outcome: 'no_en_casa' }],
+      attempts: initialAttempts,
     };
 
     const blockInProgress = pointData.blockId
@@ -511,22 +525,25 @@ export const App: React.FC = () => {
     const todayStr = getLocalTodayIso(nowDate);
     const { time, timeOfDay } = getLocalTimeOfDay(nowDate);
 
+    const shouldRecordAttempt =
+      newStatus === 'atendido' || newStatus === 'no_en_casa';
+
     const updatedPoint: HousePoint = {
       ...targetPoint,
       status: newStatus,
       updatedAt: now,
-      attempts: [
-        ...targetPoint.attempts,
-        {
-          date: todayStr,
-          time,
-          timeOfDay,
-          outcome: (newStatus === 'atendido' ? 'atendido' : 'no_en_casa') as
-            | 'atendido'
-            | 'no_en_casa',
-          note,
-        },
-      ],
+      attempts: shouldRecordAttempt
+        ? [
+            ...targetPoint.attempts,
+            {
+              date: todayStr,
+              time,
+              timeOfDay,
+              outcome: newStatus,
+              note,
+            },
+          ]
+        : targetPoint.attempts,
     };
 
     if (authRole === 'publisher_link') {
@@ -615,7 +632,9 @@ export const App: React.FC = () => {
       nextCategory === 'no_visitar'
         ? 'permanente'
         : target.status === 'permanente'
-        ? 'no_en_casa'
+        ? nextCategory === 'casa_rural'
+          ? 'pendiente'
+          : 'no_en_casa'
         : target.status;
 
     const updatedPoint: HousePoint = {
@@ -911,7 +930,11 @@ export const App: React.FC = () => {
             housePoints={db.housePoints}
             onAddNotAtHome={(pt) =>
               handleAddHousePoint(
-                { ...pt, category: 'no_en_casa' },
+                {
+                  ...pt,
+                  category:
+                    pt.category === 'casa_rural' ? 'casa_rural' : 'no_en_casa',
+                },
                 'publicador'
               )
             }
@@ -1748,6 +1771,9 @@ export const App: React.FC = () => {
             onResetTerritory={(territoryId) =>
               handleResetTerritory(territoryId, 'Administrador')
             }
+            onAddHousePoint={(pt) => handleAddHousePoint(pt, 'admin')}
+            onEditHousePoint={handleEditHousePoint}
+            onDeleteHousePoint={handleDeleteHousePoint}
             onUpdateTerritoryAssignees={handleUpdateTerritoryAssignees}
             onUpdateCongregationSettings={(name, pin) => {
               const trimmedPin = pin.trim();

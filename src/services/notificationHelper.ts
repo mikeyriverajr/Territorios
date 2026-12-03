@@ -8,11 +8,17 @@ import {
 import { getDistanceMeters } from './kmlImporter';
 import { getSlotConductorLabel } from './storageAndSync';
 
+export type RouteTravelMode = 'walking' | 'driving';
+
 /**
  * Genera el enlace directo de navegación en Google Maps hacia una coordenada GPS exacta
  */
-export function getGoogleMapsNavigationUrl(lat: number, lng: number): string {
-  return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=walking`;
+export function getGoogleMapsNavigationUrl(
+  lat: number,
+  lng: number,
+  travelMode: RouteTravelMode = 'walking'
+): string {
+  return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=${travelMode}`;
 }
 
 export function formatDistanceLabel(meters: number): string {
@@ -59,16 +65,17 @@ export function orderPointsByNearestRoute<
 }
 
 /**
- * Genera una ruta a pie multi-parada en Google Maps (hasta 9 paradas).
+ * Genera una ruta multi-parada en Google Maps (hasta 9 paradas).
  */
 export function getGoogleMapsMultiStopRouteUrl(
   origin: LatLngTuple | null,
-  points: Array<{ lat: number; lng: number }>
+  points: Array<{ lat: number; lng: number }>,
+  travelMode: RouteTravelMode = 'walking'
 ): string {
   if (points.length === 0) return '';
   const ordered = orderPointsByNearestRoute(origin, points).slice(0, 9);
   if (ordered.length === 1) {
-    return getGoogleMapsNavigationUrl(ordered[0].lat, ordered[0].lng);
+    return getGoogleMapsNavigationUrl(ordered[0].lat, ordered[0].lng, travelMode);
   }
   const dest = ordered[ordered.length - 1];
   const waypoints = ordered
@@ -80,7 +87,7 @@ export function getGoogleMapsMultiStopRouteUrl(
     : '';
   return `https://www.google.com/maps/dir/?api=1${originParam}&destination=${dest.lat},${dest.lng}&waypoints=${encodeURIComponent(
     waypoints
-  )}&travelmode=walking`;
+  )}&travelmode=${travelMode}`;
 }
 
 export function buildOverdueReminderWhatsAppMessage(
@@ -135,6 +142,9 @@ export function buildPublisherTerritoryWhatsAppMessage(
 ): string {
   const link = getPublisherTerritoryLink(territory.id);
   const byLabel = conductorName ? ` (Encargado: ${conductorName})` : '';
+  if (territory.type === 'rural') {
+    return `🏡 Link del territorio rural ${territory.name}${byLabel}:\n${link}`;
+  }
   return `🗺️ Link para anotar casas "No en casa" en ${territory.name}${byLabel}:\n${link}`;
 }
 

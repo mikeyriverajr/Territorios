@@ -328,8 +328,28 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
             const itemPoints = housePoints.filter((p) =>
               itemTerritoryIds.includes(p.territoryId)
             );
+            const ruralTerritoryIds = new Set(
+              item.itemTerritories
+                .filter((t) => t.type === 'rural')
+                .map((t) => t.id)
+            );
+            const allTerritoriesAreRural =
+              item.itemTerritories.length > 0 &&
+              item.itemTerritories.every((t) => t.type === 'rural');
+            const itemRuralHouses = itemPoints.filter(
+              (p) =>
+                p.category === 'casa_rural' ||
+                (p.category !== 'no_visitar' &&
+                  ruralTerritoryIds.has(p.territoryId))
+            );
+            const completedRuralHouses = itemRuralHouses.filter(
+              (p) => p.status === 'atendido'
+            );
             const pendingNotAtHome = itemPoints.filter(
-              (p) => p.status === 'no_en_casa'
+              (p) =>
+                p.status === 'no_en_casa' &&
+                p.category !== 'casa_rural' &&
+                !ruralTerritoryIds.has(p.territoryId)
             );
             const noVisitarList = itemPoints.filter(
               (p) => p.category === 'no_visitar'
@@ -493,10 +513,20 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
                               {itemBlocks.length}
                             </span>
                           )}
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-300">
-                            <Home className="w-3.5 h-3.5 text-amber-600" />
-                            No en casa: {pendingNotAtHome.length}
-                          </span>
+                          {itemRuralHouses.length > 0 && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 text-blue-900 border border-blue-200">
+                              <Home className="w-3.5 h-3.5 text-blue-600" />
+                              Casas rurales: {completedRuralHouses.length}/
+                              {itemRuralHouses.length}
+                            </span>
+                          )}
+                          {(!allTerritoriesAreRural ||
+                            pendingNotAtHome.length > 0) && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-300">
+                              <Home className="w-3.5 h-3.5 text-amber-600" />
+                              No en casa: {pendingNotAtHome.length}
+                            </span>
+                          )}
                           {noVisitarList.length > 0 && (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 text-red-900 border border-red-300 font-extrabold">
                               <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
