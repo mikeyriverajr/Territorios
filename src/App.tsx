@@ -23,8 +23,10 @@ import {
   findBlockForCoordinates,
   generateHouseShortCode,
   getLocalSaveVersion,
+  getLocalTodayIso,
   getSlotConductors,
   getTerritoryAssignees,
+  hasFailedCloudPush,
   hasPendingCloudPush,
   isCloudNewerThanLocal,
   isTerritoryAssignedTo,
@@ -32,6 +34,7 @@ import {
   loadSavedAuthSession,
   markWholeTerritoryCompleted,
   resetTerritoryForNewCycle,
+  retryPendingCloudPush,
   sanitizeDatabase,
   saveAuthSession,
   saveDatabase,
@@ -175,6 +178,10 @@ export const App: React.FC = () => {
     const syncFromCloud = async () => {
       try {
         if (hasPendingCloudPush()) return;
+        if (hasFailedCloudPush()) {
+          const pushed = await retryPendingCloudPush();
+          if (!pushed || !active) return;
+        }
         const versionBefore = getLocalSaveVersion();
         const cloudDb = await fetchCloudDatabase();
         if (!active) return;
@@ -274,6 +281,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const handleOnline = () => {
+      void retryPendingCloudPush();
       setDb((prev) => {
         if (prev.offlineQueue.length === 0) return prev;
         return saveDatabase({ ...prev, offlineQueue: [] });
@@ -300,7 +308,9 @@ export const App: React.FC = () => {
     recordedByRole: 'publicador' | 'conductor' | 'admin'
   ) => {
     setDb((prev) => {
-      const now = new Date().toISOString();
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const todayStr = getLocalTodayIso(nowDate);
       const safeCategory: HousePointCategory =
         recordedByRole === 'publicador' ? 'no_en_casa' : pointData.category;
       const isPermanent = safeCategory === 'no_visitar';
@@ -330,7 +340,7 @@ export const App: React.FC = () => {
         updatedAt: now,
         attempts: isPermanent
           ? []
-          : [{ date: now.slice(0, 10), outcome: 'no_en_casa' }],
+          : [{ date: todayStr, outcome: 'no_en_casa' }],
       };
 
       let nextDb: AppDatabase = {
@@ -346,7 +356,7 @@ export const App: React.FC = () => {
               ? {
                   ...b,
                   status: 'en_progreso',
-                  lastWorkedAt: now.slice(0, 10),
+                  lastWorkedAt: todayStr,
                 }
               : b
           ),
@@ -370,7 +380,9 @@ export const App: React.FC = () => {
       const targetPoint = prev.housePoints.find((p) => p.id === pointId);
       if (!targetPoint) return prev;
 
-      const now = new Date().toISOString();
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const todayStr = getLocalTodayIso(nowDate);
       const updatedPoints = prev.housePoints.map((p) => {
         if (p.id !== pointId) return p;
         return {
@@ -380,7 +392,7 @@ export const App: React.FC = () => {
           attempts: [
             ...p.attempts,
             {
-              date: now.slice(0, 10),
+              date: todayStr,
               outcome: (newStatus === 'atendido' ? 'atendido' : 'no_en_casa') as
                 | 'atendido'
                 | 'no_en_casa',
@@ -422,7 +434,7 @@ export const App: React.FC = () => {
       const targetBlock = prev.blocks.find((b) => b.id === blockId);
       if (!targetBlock) return prev;
 
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = getLocalTodayIso();
       let nextDb: AppDatabase = {
         ...prev,
         blocks: prev.blocks.map((b) => {
@@ -591,14 +603,20 @@ export const App: React.FC = () => {
   if (authRole === 'publisher_link') {
     const slotList = db.schedule || [];
     const slot = publisherSlotId
-      ? slotList.find((s) => s.id === publisherSlotId) ||
-        (!publisherTerritoryId ? slotList[0] : undefined)
+      ? slotList.find((s) => s.id === publisherSlotId)
       : undefined;
+    const slotHasTerritories = Boolean(
+      slot &&
+        Array.isArray(slot.territoryIds) &&
+        slot.territoryIds.some((tid) =>
+          db.territories.some((t) => t.id === tid)
+        )
+    );
     const hasPersonalTerr = Boolean(
       publisherTerritoryId &&
         db.territories.some((t) => t.id === publisherTerritoryId)
     );
-    if (slot || hasPersonalTerr) {
+    if ((slot && slotHasTerritories) || hasPersonalTerr) {
       return (
         <ErrorBoundary>
           <PublisherLightView
@@ -620,6 +638,36 @@ export const App: React.FC = () => {
         </ErrorBoundary>
       );
     }
+
+    return (
+      <div className="min-h-screen bg-slate-900 text-white flex items-center justify-center p-4">
+        <div className="bg-slate-800 border border-slate-700 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center space-y-4 shadow-2xl">
+          <TerriMapLogo className="w-12 h-12 mx-auto" />
+          <h1 className="text-xl font-black">
+            {slot && !slotHasTerritories
+              ? 'Esta salida aún no tiene territorio asignado'
+              : 'Este enlace ya no está activo'}
+          </h1>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            {slot && !slotHasTerritories
+              ? 'El encargado todavía no asignó un territorio para esta salida. Pide el enlace actualizado al conductor del grupo.'
+              : 'La salida o territorio de este enlace ya fue completado, eliminado o el link está incompleto. Solicita un enlace nuevo al conductor.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              window.history.replaceState({}, '', window.location.pathname);
+              setPublisherSlotId(null);
+              setPublisherTerritoryId(null);
+              setAuthRole(null);
+            }}
+            className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-black text-sm rounded-xl cursor-pointer transition"
+          >
+            Ir al Inicio
+          </button>
+        </div>
+      </div>
+    );
   }
 
   // Si no ha iniciado sesión, mostrar la pantalla de Login para Conductores y Siervo de Territorios / Admin
@@ -811,7 +859,10 @@ export const App: React.FC = () => {
                 : [mapOpenForTerritoryId]
             }
             onSelectTerritory={(id) => setMapOpenForTerritoryId(id)}
-            onBack={() => setMapOpenForTerritoryId(null)}
+            onBack={() => {
+              setMapOpenForTerritoryId(null);
+              setActiveSlotForMap(null);
+            }}
             onAddHousePoint={(pt) =>
               handleAddHousePoint(
                 pt,
@@ -850,16 +901,17 @@ export const App: React.FC = () => {
               handleCompleteWholeTerritory(territoryId, condName)
             }
             onMarkNotificationRead={(notifId) => {
-              const nextDb = saveDatabase({
-                ...db,
-                pushNotifications: db.pushNotifications.map((n) =>
-                  n.id === notifId ? { ...n, readByConductor: true } : n
-                ),
-              });
-              setDb(nextDb);
+              setDb((prev) =>
+                saveDatabase({
+                  ...prev,
+                  pushNotifications: prev.pushNotifications.map((n) =>
+                    n.id === notifId ? { ...n, readByConductor: true } : n
+                  ),
+                })
+              );
             }}
           />
-        ) : (
+        ) : authRole === 'admin' ? (
           <AdminDashboard
             db={db}
             onOpenTerritoryInMap={(territoryId) => {
@@ -872,30 +924,94 @@ export const App: React.FC = () => {
               newTerritories: Territory[],
               newBlocks: Block[],
               newPoints: HousePoint[],
-              replaceAll: boolean
+              replaceAll: boolean,
+              hasFile2Data?: boolean
             ) => {
-              const nextDb: AppDatabase = replaceAll
-                ? {
-                    ...db,
+              const file2Present =
+                hasFile2Data ??
+                (newBlocks.length > 0 || newPoints.length > 0);
+              setDb((prev) => {
+                if (replaceAll) {
+                  const existingNoVisitar = prev.housePoints.filter(
+                    (p) => p.category === 'no_visitar'
+                  );
+                  const dedupedNewPoints = newPoints.filter((np) => {
+                    if (np.category !== 'no_visitar') return true;
+                    return !existingNoVisitar.some(
+                      (ep) =>
+                        ep.territoryId === np.territoryId &&
+                        Math.abs(ep.lat - np.lat) < 1e-5 &&
+                        Math.abs(ep.lng - np.lng) < 1e-5
+                    );
+                  });
+                  return saveDatabase({
+                    ...prev,
                     territories:
                       newTerritories.length > 0
                         ? newTerritories
-                        : db.territories,
-                    blocks: newBlocks,
-                    housePoints: [
-                      ...db.housePoints.filter(
-                        (p) => p.category === 'no_visitar'
-                      ),
-                      ...newPoints,
-                    ],
-                  }
-                : {
-                    ...db,
-                    territories: [...db.territories, ...newTerritories],
-                    blocks: [...db.blocks, ...newBlocks],
-                    housePoints: [...db.housePoints, ...newPoints],
+                        : prev.territories,
+                    blocks: file2Present ? newBlocks : prev.blocks,
+                    housePoints: file2Present
+                      ? [...existingNoVisitar, ...dedupedNewPoints]
+                      : prev.housePoints,
+                  });
+                }
+
+                const newTerrMap = new Map(newTerritories.map((t) => [t.id, t]));
+                const mergedTerritories = prev.territories.map((t) => {
+                  const incoming = newTerrMap.get(t.id);
+                  if (!incoming) return t;
+                  newTerrMap.delete(t.id);
+                  return {
+                    ...t,
+                    name: incoming.name,
+                    description: incoming.description ?? t.description,
+                    type: incoming.type,
+                    polygon: incoming.polygon,
                   };
-              setDb(saveDatabase(nextDb));
+                });
+                mergedTerritories.push(...newTerrMap.values());
+
+                const newBlockMap = new Map(newBlocks.map((b) => [b.id, b]));
+                const mergedBlocks = prev.blocks.map((b) => {
+                  const incoming = newBlockMap.get(b.id);
+                  if (!incoming) return b;
+                  newBlockMap.delete(b.id);
+                  return {
+                    ...b,
+                    territoryId: incoming.territoryId,
+                    code: incoming.code,
+                    name: incoming.name,
+                    description: incoming.description ?? b.description,
+                    polygon: incoming.polygon,
+                  };
+                });
+                mergedBlocks.push(...newBlockMap.values());
+
+                const existingPointIds = new Set(
+                  prev.housePoints.map((p) => p.id)
+                );
+                const newUniquePoints = newPoints.filter((np) => {
+                  if (existingPointIds.has(np.id)) return false;
+                  if (np.category === 'no_visitar') {
+                    return !prev.housePoints.some(
+                      (ep) =>
+                        ep.category === 'no_visitar' &&
+                        ep.territoryId === np.territoryId &&
+                        Math.abs(ep.lat - np.lat) < 1e-5 &&
+                        Math.abs(ep.lng - np.lng) < 1e-5
+                    );
+                  }
+                  return true;
+                });
+
+                return saveDatabase({
+                  ...prev,
+                  territories: mergedTerritories,
+                  blocks: mergedBlocks,
+                  housePoints: [...prev.housePoints, ...newUniquePoints],
+                });
+              });
             }}
             onAddConductor={(name, pin, isAdmin) => {
               const newCond: ConductorUser = {
@@ -904,48 +1020,58 @@ export const App: React.FC = () => {
                 pin,
                 isAdmin: Boolean(isAdmin),
               };
-              setDb(
+              setDb((prev) =>
                 saveDatabase({
-                  ...db,
-                  conductors: [...db.conductors, newCond],
+                  ...prev,
+                  conductors: [...prev.conductors, newCond],
                 })
               );
             }}
             onToggleConductorAdmin={(conductorId) => {
-              const target = db.conductors.find((c) => c.id === conductorId);
-              if (!target) return;
-              const adminCount = db.conductors.filter((c) => c.isAdmin).length;
-              if (target.isAdmin && adminCount <= 1) {
-                return;
-              }
-              setDb(
-                saveDatabase({
-                  ...db,
-                  conductors: db.conductors.map((c) =>
+              setDb((prev) => {
+                const target = prev.conductors.find(
+                  (c) => c.id === conductorId
+                );
+                if (!target) return prev;
+                const adminCount = prev.conductors.filter(
+                  (c) => c.isAdmin
+                ).length;
+                if (target.isAdmin && adminCount <= 1) {
+                  return prev;
+                }
+                return saveDatabase({
+                  ...prev,
+                  conductors: prev.conductors.map((c) =>
                     c.id === conductorId ? { ...c, isAdmin: !c.isAdmin } : c
                   ),
-                })
-              );
+                });
+              });
             }}
             onDeleteConductor={(conductorId) => {
-              const target = db.conductors.find((c) => c.id === conductorId);
-              const adminCount = db.conductors.filter((c) => c.isAdmin).length;
-              if (target?.isAdmin && adminCount <= 1) {
-                return;
-              }
-              setDb(
-                saveDatabase({
-                  ...db,
-                  conductors: db.conductors.filter((c) => c.id !== conductorId),
-                })
-              );
+              setDb((prev) => {
+                const target = prev.conductors.find(
+                  (c) => c.id === conductorId
+                );
+                const adminCount = prev.conductors.filter(
+                  (c) => c.isAdmin
+                ).length;
+                if (target?.isAdmin && adminCount <= 1) {
+                  return prev;
+                }
+                return saveDatabase({
+                  ...prev,
+                  conductors: prev.conductors.filter(
+                    (c) => c.id !== conductorId
+                  ),
+                });
+              });
             }}
             onAddScheduleSlot={(slotData, assignmentModes) => {
               const newSlot: ScheduleSlot = {
                 ...slotData,
                 id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               };
-              const assignDate = slotData.date || new Date().toISOString().slice(0, 10);
+              const assignDate = slotData.date || getLocalTodayIso();
               const slotTerritorySet = new Set(slotData.territoryIds);
               const slotConds = getSlotConductors(newSlot);
               const slotAssignees: TerritoryAssignee[] = slotConds.map((c) => ({
@@ -981,8 +1107,7 @@ export const App: React.FC = () => {
               );
             }}
             onUpdateScheduleSlot={(updatedSlot, assignmentModes) => {
-              const assignDate =
-                updatedSlot.date || new Date().toISOString().slice(0, 10);
+              const assignDate = updatedSlot.date || getLocalTodayIso();
               const slotTerritorySet = new Set(updatedSlot.territoryIds);
               const slotConds = getSlotConductors(updatedSlot);
               const slotAssignees: TerritoryAssignee[] = slotConds.map((c) => ({
@@ -1012,9 +1137,9 @@ export const App: React.FC = () => {
               );
             }}
             onUpdateCustomLocations={(locations: MeetingLocation[]) => {
-              setDb(
+              setDb((prev) =>
                 saveDatabase({
-                  ...db,
+                  ...prev,
                   customLocations: locations,
                 })
               );
@@ -1154,10 +1279,10 @@ export const App: React.FC = () => {
               });
             }}
             onUpdateNotificationTemplate={(updated: PushNotificationTemplate) => {
-              setDb(
+              setDb((prev) =>
                 saveDatabase({
-                  ...db,
-                  notificationTemplates: db.notificationTemplates.map((t) =>
+                  ...prev,
+                  notificationTemplates: prev.notificationTemplates.map((t) =>
                     t.id === updated.id ? updated : t
                   ),
                 })
@@ -1201,11 +1326,11 @@ export const App: React.FC = () => {
             }
             onUpdateTerritoryAssignees={handleUpdateTerritoryAssignees}
             onUpdateCongregationSettings={(name, pin) => {
-              setDb(
+              setDb((prev) =>
                 saveDatabase({
-                  ...db,
-                  congregationName: name.trim() || db.congregationName,
-                  adminPin: pin.trim() || db.adminPin,
+                  ...prev,
+                  congregationName: name.trim() || prev.congregationName,
+                  adminPin: pin.trim() || prev.adminPin,
                 })
               );
             }}
@@ -1221,7 +1346,7 @@ export const App: React.FC = () => {
               }
             }}
           />
-        )}
+        ) : null}
       </main>
 
       <WeeklyScheduleModal

@@ -557,18 +557,20 @@ export function generateS13PdfBytes(
     `4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n`
   );
 
+  const encoder = new TextEncoder();
+
   pageStreams.forEach((stream, i) => {
     const pageObjId = 5 + i * 2;
     const contentObjId = 6 + i * 2;
+    const streamByteLength = encoder.encode(stream).length;
     objects.push(
       `${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentObjId} 0 R >>\nendobj\n`
     );
     objects.push(
-      `${contentObjId} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`
+      `${contentObjId} 0 obj\n<< /Length ${streamByteLength} >>\nstream\n${stream}\nendstream\nendobj\n`
     );
   });
 
-  const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
   const offsets: number[] = [0]; // objeto 0 libre
   let currentOffset = 0;

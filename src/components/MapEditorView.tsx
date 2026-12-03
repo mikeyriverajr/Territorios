@@ -28,6 +28,7 @@ import {
   TerritoryType,
 } from '../types/territory';
 import { getPolygonCentroid } from '../services/kmlImporter';
+import { getLocalTodayIso } from '../services/storageAndSync';
 import {
   clonePolygon,
   compareBlockCodes,
@@ -1526,7 +1527,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             type: draftTerritoryType,
             status: 'en_curso',
             polygon: clonePolygon(draftPolygon),
-            startedAt: new Date().toISOString().slice(0, 10),
+            startedAt: getLocalTodayIso(),
           },
         };
       }
@@ -2028,6 +2029,14 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                   }}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white font-bold text-sm"
                 >
+                  {territoryFilterQuery.trim() &&
+                    !filteredTerritories.some(
+                      (t) => t.id === selectedTerritoryId
+                    ) && (
+                      <option value={selectedTerritoryId} disabled>
+                        Seleccionar resultado ({filteredTerritories.length})...
+                      </option>
+                    )}
                   {filteredTerritories.map((t) => (
                     <option key={t.id} value={t.id}>
                       #{t.number} — {t.name} ({blockCountByTerritory.get(t.id) || 0}{' '}

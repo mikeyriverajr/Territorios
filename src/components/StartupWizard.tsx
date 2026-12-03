@@ -37,6 +37,7 @@ import {
   dayOfWeekFromDate,
   getDefaultNotificationTemplates,
   getDemoDatabase,
+  getLocalTodayIso,
   loadCloudConfig,
   sanitizeDatabase,
   saveCloudConfig,
@@ -92,7 +93,7 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
   const [step3Error, setStep3Error] = useState<string>('');
 
   // Paso 4: Primera Salida del Programa Semanal (Opcional)
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getLocalTodayIso();
   const [schedule, setSchedule] = useState<ScheduleSlot[]>([]);
   const [slotDate, setSlotDate] = useState<string>(todayIso);
   const [time, setTime] = useState<string>('09:30');

@@ -91,6 +91,15 @@ interface FieldMapViewProps {
   ) => void;
 }
 
+function escapeHtmlAttr(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 const QUICK_DESCRIPTIONS = [
   'Casa sin número',
   'Reja negra',
@@ -177,6 +186,11 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
   const doNotCallList = useMemo(
     () => territoryPoints.filter((p) => p.category === 'no_visitar'),
+    [territoryPoints]
+  );
+
+  const ruralHouses = useMemo(
+    () => territoryPoints.filter((p) => p.category !== 'no_visitar'),
     [territoryPoints]
   );
 
@@ -518,7 +532,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
       const markerIcon = L.divIcon({
         className: 'custom-house-pin',
-        html: `<div title="${pt.shortCode || ''}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#fff;border:2px solid #fff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:pointer;${ring}">${label}</div>`,
+        html: `<div title="${escapeHtmlAttr(pt.shortCode || '')}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#fff;border:2px solid #fff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:pointer;${ring}">${label}</div>`,
         iconSize: [22, 22],
         iconAnchor: [11, 11],
       });
@@ -1389,7 +1403,9 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
               <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-xs text-slate-400">
                 <span>
-                  Intentos registrados: {selectedPoint.attempts.length || 1}
+                  {selectedPoint.category === 'no_visitar'
+                    ? 'Dirección permanente'
+                    : `Intentos registrados: ${selectedPoint.attempts.length}`}
                 </span>
                 <button
                   onClick={() => {
@@ -1464,54 +1480,60 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
           <div className="space-y-2.5">
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
               {activeTerritory.type === 'rural'
-                ? `Casas Rurales (${territoryPoints.length})`
+                ? `Casas Rurales (${ruralHouses.length})`
                 : `Casas "No en Casa" (${pendingNotAtHome.length})`}
             </h3>
 
             {activeTerritory.type === 'rural' ? (
-              <div className="space-y-2">
-                {territoryPoints.map((pt) => (
-                  <div
-                    key={pt.id}
-                    onClick={() => {
-                      setSelectedPointId(pt.id);
-                      mapInstanceRef.current?.setView([pt.lat, pt.lng], 17);
-                    }}
-                    className={`p-3 rounded-xl border-2 cursor-pointer transition ${
-                      pt.status === 'atendido'
-                        ? 'bg-emerald-50/70 border-emerald-300'
-                        : pt.status === 'no_en_casa'
-                        ? 'bg-amber-50 border-amber-400'
-                        : 'bg-white border-slate-200 hover:border-blue-400'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="text-xs font-extrabold uppercase px-2 py-0.5 rounded bg-slate-200 text-slate-800">
-                          {pt.status === 'atendido'
-                            ? '✅ Visitada'
-                            : pt.status === 'no_en_casa'
-                            ? '🏠 No en casa'
-                            : '🏡 Pendiente'}
-                        </span>
-                        <div className="font-bold text-sm text-slate-900 mt-1">
-                          {pt.label}
+              ruralHouses.length === 0 ? (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-center text-sm text-slate-600">
+                  No hay casas rurales registradas en {activeTerritory.name}.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {ruralHouses.map((pt) => (
+                    <div
+                      key={pt.id}
+                      onClick={() => {
+                        setSelectedPointId(pt.id);
+                        mapInstanceRef.current?.setView([pt.lat, pt.lng], 17);
+                      }}
+                      className={`p-3 rounded-xl border-2 cursor-pointer transition ${
+                        pt.status === 'atendido'
+                          ? 'bg-emerald-50/70 border-emerald-300'
+                          : pt.status === 'no_en_casa'
+                          ? 'bg-amber-50 border-amber-400'
+                          : 'bg-white border-slate-200 hover:border-blue-400'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-extrabold uppercase px-2 py-0.5 rounded bg-slate-200 text-slate-800">
+                            {pt.status === 'atendido'
+                              ? '✅ Visitada'
+                              : pt.status === 'no_en_casa'
+                              ? '🏠 No en casa'
+                              : '🏡 Pendiente'}
+                          </span>
+                          <div className="font-bold text-sm text-slate-900 mt-1">
+                            {pt.label}
+                          </div>
                         </div>
+                        <a
+                          href={getGoogleMapsNavigationUrl(pt.lat, pt.lng)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-blue-700 text-white font-bold text-xs"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          Ir
+                        </a>
                       </div>
-                      <a
-                        href={getGoogleMapsNavigationUrl(pt.lat, pt.lng)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-blue-700 text-white font-bold text-xs"
-                      >
-                        <Navigation className="w-3.5 h-3.5" />
-                        Ir
-                      </a>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )
             ) : pendingNotAtHome.length === 0 ? (
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-center text-sm text-slate-600">
                 No hay casas "No en casa" pendientes para{' '}

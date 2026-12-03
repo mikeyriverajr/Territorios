@@ -38,13 +38,21 @@ export default defineConfig({
 
           if (req.method === 'POST') {
             let body = ''
+            req.on('error', () => {
+              if (!res.headersSent) {
+                res.statusCode = 400
+                res.end(JSON.stringify({ ok: false }))
+              }
+            })
             req.on('data', (chunk) => {
               body += chunk
             })
             req.on('end', () => {
               try {
                 JSON.parse(body)
-                fs.writeFileSync(CLOUD_DB_FILE, body, 'utf-8')
+                const tmpFile = `${CLOUD_DB_FILE}.tmp`
+                fs.writeFileSync(tmpFile, body, 'utf-8')
+                fs.renameSync(tmpFile, CLOUD_DB_FILE)
                 res.statusCode = 200
                 res.end(JSON.stringify({ ok: true }))
               } catch {

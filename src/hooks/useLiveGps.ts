@@ -70,9 +70,12 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
   const [accuracy, setAccuracy] = useState<number | null>(null);
   const [isTracking, setIsTracking] = useState<boolean>(autoStart);
   const [error, setError] = useState<GeolocationPositionError | null>(null);
+  const [trackingEpoch, setTrackingEpoch] = useState<number>(0);
 
   const onFirstFixRef = useRef(onFirstFix);
   onFirstFixRef.current = onFirstFix;
+  const errorRef = useRef<GeolocationPositionError | null>(null);
+  errorRef.current = error;
 
   const hasFirstFixRef = useRef(false);
   const watchIdRef = useRef<number | null>(null);
@@ -348,10 +351,14 @@ export function useLiveGps(options: UseLiveGpsOptions = {}): LiveGpsState {
         watchIdRef.current = null;
       }
     };
-  }, [isTracking, updateHeadingThrottled]);
+  }, [isTracking, trackingEpoch, updateHeadingThrottled]);
 
   const startTracking = useCallback(() => {
     setIsTracking(true);
+    if (watchIdRef.current === null || errorRef.current !== null) {
+      setError(null);
+      setTrackingEpoch((n) => n + 1);
+    }
     void requestCompassPermission();
   }, [requestCompassPermission]);
 

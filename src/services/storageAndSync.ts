@@ -18,6 +18,20 @@ import { isPointInPolygon } from './kmlImporter';
 const STORAGE_KEY = 'territorios_congregacion_db_v3';
 const SUPABASE_CONFIG_KEY = 'territorios_supabase_config_v1';
 const AUTH_SESSION_KEY = 'territorios_auth_session_v1';
+const PENDING_CLOUD_PUSH_KEY = 'territorios_pending_cloud_push_v1';
+
+export function getLocalTodayIso(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function addDaysToIsoDate(iso: string, days: number): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  return getLocalTodayIso(new Date(y, m - 1, d + days));
+}
 
 export interface StoredAuthSession {
   role: 'admin' | 'conductor';
@@ -188,7 +202,7 @@ export function getBlankLiveDatabase(): AppDatabase {
  * Base de datos de demostración opcional (por si desean cargar datos de ejemplo desde el asistente)
  */
 export function getDemoDatabase(): AppDatabase {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getLocalTodayIso();
 
   const conductors: ConductorUser[] = [
     { id: 'cond-1', name: 'Hno. Carlos Gómez', pin: '1111', isAdmin: true },
@@ -574,14 +588,22 @@ export function syncTerritoryAssigneeFields(
   assignmentNotes?: string
 ): Territory {
   const seenIds = new Set<string>();
-  const seenNames = new Set<string>();
+  const seenNameIndex = new Map<string, number>();
   const deduped: TerritoryAssignee[] = [];
   for (const a of assignees) {
     if (!a || (!a.id && !a.name)) continue;
+    const normName = (a.name || '').trim().toLowerCase();
     if (a.id && seenIds.has(a.id)) continue;
-    if (!a.id && a.name && seenNames.has(a.name)) continue;
+    if (normName && seenNameIndex.has(normName)) {
+      const existingIdx = seenNameIndex.get(normName)!;
+      if (!deduped[existingIdx].id && a.id) {
+        deduped[existingIdx] = { ...deduped[existingIdx], id: a.id };
+        seenIds.add(a.id);
+      }
+      continue;
+    }
     if (a.id) seenIds.add(a.id);
-    if (a.name) seenNames.add(a.name);
+    if (normName) seenNameIndex.set(normName, deduped.length);
     deduped.push(a);
   }
 
@@ -759,12 +781,36 @@ let isPushingToCloud = false;
 let lastLocalSaveVersion = 0;
 let lastLocalSaveTimeMs = 0;
 
+function getPendingCloudPushFlag(): boolean {
+  try {
+    return localStorage.getItem(PENDING_CLOUD_PUSH_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setPendingCloudPushFlag(pending: boolean): void {
+  try {
+    if (pending) {
+      localStorage.setItem(PENDING_CLOUD_PUSH_KEY, '1');
+    } else {
+      localStorage.removeItem(PENDING_CLOUD_PUSH_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function getLocalSaveVersion(): number {
   return lastLocalSaveVersion;
 }
 
 export function hasPendingCloudPush(): boolean {
   return isPushingToCloud || latestPendingPushDb !== null;
+}
+
+export function hasFailedCloudPush(): boolean {
+  return getPendingCloudPushFlag();
 }
 
 export function isCloudNewerThanLocal(
@@ -785,15 +831,40 @@ async function flushCloudPushQueue(): Promise<void> {
     while (latestPendingPushDb) {
       const nextToPush = latestPendingPushDb;
       latestPendingPushDb = null;
+      if (!nextToPush.isConfigured) {
+        if (!latestPendingPushDb) {
+          setPendingCloudPushFlag(false);
+        }
+        continue;
+      }
       const supa = loadCloudConfig();
+      let pushedOk = false;
       if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
-        await pushDatabaseToSupabase(nextToPush, supa).catch(() => {});
+        try {
+          const res = await pushDatabaseToSupabase(nextToPush, supa);
+          pushedOk = res.ok;
+        } catch {
+          pushedOk = false;
+        }
       } else {
-        await fetch('/api/cloud-state', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(nextToPush),
-        }).catch(() => {});
+        try {
+          const res = await fetch('/api/cloud-state', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(nextToPush),
+          });
+          pushedOk = res.ok;
+        } catch {
+          pushedOk = false;
+        }
+      }
+
+      if (pushedOk) {
+        if (!latestPendingPushDb) {
+          setPendingCloudPushFlag(false);
+        }
+      } else {
+        setPendingCloudPushFlag(true);
       }
     }
   } finally {
@@ -807,6 +878,20 @@ function enqueueCloudPush(dbToPush: AppDatabase): void {
   if (!isPushingToCloud) {
     void flushCloudPushQueue();
   }
+}
+
+export async function retryPendingCloudPush(): Promise<boolean> {
+  if (typeof window === 'undefined') return true;
+  if (isPushingToCloud) return false;
+  if (!getPendingCloudPushFlag()) return true;
+  const localDb = loadDatabase();
+  if (!localDb.isConfigured) {
+    setPendingCloudPushFlag(false);
+    return true;
+  }
+  latestPendingPushDb = localDb;
+  await flushCloudPushQueue();
+  return !getPendingCloudPushFlag();
 }
 
 export function saveDatabase(db: AppDatabase): AppDatabase {
@@ -830,6 +915,9 @@ export function saveDatabase(db: AppDatabase): AppDatabase {
     console.error('Error guardando en almacenamiento local:', e);
   }
 
+  if (updated.isConfigured) {
+    setPendingCloudPushFlag(true);
+  }
   enqueueCloudPush(updated);
 
   return updated;
@@ -930,7 +1018,7 @@ export function markWholeTerritoryCompleted(
   const territory = db.territories.find((t) => t.id === territoryId);
   if (!territory) return db;
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayIso();
   const terrBlocks = db.blocks.filter((b) => b.territoryId === territoryId);
   const terrPoints = db.housePoints.filter((p) => p.territoryId === territoryId);
   const resolvedCount = terrPoints.filter(
@@ -992,7 +1080,7 @@ export function resetTerritoryForNewCycle(
   territoryId: string,
   newConductor?: string
 ): AppDatabase {
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayIso();
 
   const updatedTerritories = db.territories.map((t) => {
     if (t.id !== territoryId) return t;
@@ -1059,7 +1147,7 @@ export function completeAndReturnTerritory(
   const territory = db.territories.find((t) => t.id === territoryId);
   if (!territory) return db;
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getLocalTodayIso();
   const terrBlocks = db.blocks.filter((b) => b.territoryId === territoryId);
   const terrPoints = db.housePoints.filter((p) => p.territoryId === territoryId);
   const resolvedCount = terrPoints.filter(
@@ -1100,12 +1188,21 @@ export function completeAndReturnTerritory(
       : t
   );
 
-  const updatedSchedule = (db.schedule || [])
-    .map((s) => ({
-      ...s,
-      territoryIds: (s.territoryIds || []).filter((id) => id !== territoryId),
-    }))
-    .filter((s) => s.territoryIds.length > 0);
+  const updatedSchedule = (db.schedule || []).reduce<ScheduleSlot[]>(
+    (acc, s) => {
+      const origIds = Array.isArray(s.territoryIds) ? s.territoryIds : [];
+      const hadTerritory = origIds.includes(territoryId);
+      const nextIds = hadTerritory
+        ? origIds.filter((id) => id !== territoryId)
+        : origIds;
+      if (hadTerritory && nextIds.length === 0) {
+        return acc;
+      }
+      acc.push(hadTerritory ? { ...s, territoryIds: nextIds } : s);
+      return acc;
+    },
+    []
+  );
 
   return saveDatabase({
     ...db,
@@ -1142,10 +1239,16 @@ export function generateHouseShortCode(
     const existingNV = db.housePoints.filter(
       (p) =>
         p.territoryId === territoryId &&
-        (blockCode ? p.blockCode === blockCode : true) &&
+        (blockCode ? p.blockCode === blockCode : !p.blockCode) &&
         p.category === 'no_visitar'
     );
-    const nextNum = existingNV.length + 1;
+    const maxNVSeq = existingNV.reduce((max, p, idx) => {
+      const parsedFromCode = p.shortCode?.match(/-NV(\d+)$/i)?.[1];
+      const val =
+        p.seqNumber ?? (parsedFromCode ? parseInt(parsedFromCode, 10) : idx + 1);
+      return Math.max(max, Number.isFinite(val) ? val : 0);
+    }, 0);
+    const nextNum = maxNVSeq + 1;
     return { seqNumber: nextNum, shortCode: `${prefix}-NV${nextNum}` };
   }
 

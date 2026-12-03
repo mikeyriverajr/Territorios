@@ -63,10 +63,12 @@ import {
   triggerBrowserNotification,
 } from '../services/notificationHelper';
 import {
+  addDaysToIsoDate,
   CloudSyncConfig,
   DAYS_OF_WEEK,
   dayOfWeekFromDate,
   getEnvCloudConfig,
+  getLocalTodayIso,
   getSlotConductorLabel,
   getSlotConductors,
   getTerritoryAssignees,
@@ -89,11 +91,10 @@ function shiftDateToDayOfWeek(iso: string, targetDay: string): string {
   const [y, m, d] = iso.split('-').map(Number);
   const base = y && m && d ? new Date(y, m - 1, d) : new Date();
   const targetIdx = DAYS_OF_WEEK.indexOf(targetDay);
+  if (targetIdx < 0) return iso;
   const diff = (targetIdx - base.getDay() + 7) % 7;
   base.setDate(base.getDate() + diff);
-  const mm = String(base.getMonth() + 1).padStart(2, '0');
-  const dd = String(base.getDate()).padStart(2, '0');
-  return `${base.getFullYear()}-${mm}-${dd}`;
+  return getLocalTodayIso(base);
 }
 
 interface AdminDashboardProps {
@@ -104,7 +105,8 @@ interface AdminDashboardProps {
     newTerritories: Territory[],
     newBlocks: Block[],
     newPoints: HousePoint[],
-    replaceAll: boolean
+    replaceAll: boolean,
+    hasFile2Data?: boolean
   ) => void;
   onAddConductor: (name: string, pin: string, isAdmin?: boolean) => void;
   onToggleConductorAdmin: (conductorId: string) => void;
@@ -185,7 +187,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newConductorIsAdmin, setNewConductorIsAdmin] = useState<boolean>(false);
 
   // Estados para Programa Semanal (asignación por fecha + día + múltiples encargados)
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getLocalTodayIso();
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [slotDate, setSlotDate] = useState<string>(todayIso);
   const [dayOfWeek, setDayOfWeek] = useState<string>(dayOfWeekFromDate(todayIso));
@@ -229,10 +231,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
   const [replaceExistingOnImport, setReplaceExistingOnImport] =
     useState<boolean>(true);
+  const [hasUploadedFile2, setHasUploadedFile2] = useState<boolean>(false);
   const [importStatusMsg, setImportStatusMsg] = useState<string>('');
 
   // Estados de Ajustes
   const [congNameEdit, setCongNameEdit] = useState<string>(db.congregationName);
+  useEffect(() => {
+    setCongNameEdit(db.congregationName);
+  }, [db.congregationName]);
   const [cloudCfg, setCloudCfg] = useState<CloudSyncConfig>(() =>
     loadCloudConfig()
   );
@@ -333,7 +339,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const safeName = (db.congregationName || 'Congregacion')
       .trim()
       .replace(/\s+/g, '_');
-    const dateStr = new Date().toISOString().slice(0, 10);
+    const dateStr = getLocalTodayIso();
     a.href = url;
     a.download = `Respaldo_Territorios_${safeName}_${dateStr}.json`;
     a.click();
@@ -556,13 +562,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const getTerritoryLastCompletedDate = (t: Territory): string => {
-    const latestS13 = db.s13History.find((r) => r.territoryId === t.id);
-    return (
-      t.completedAt ||
-      t.lastCompletedAt ||
-      latestS13?.completedAt ||
-      ''
-    );
+    const dates: string[] = [];
+    if (t.completedAt) dates.push(t.completedAt);
+    if (t.lastCompletedAt) dates.push(t.lastCompletedAt);
+    db.s13History
+      .filter((r) => r.territoryId === t.id && r.completedAt)
+      .forEach((r) => dates.push(r.completedAt));
+    if (dates.length === 0) return '';
+    return dates.sort((a, b) => b.localeCompare(a))[0];
   };
 
   const sortedTerritoriesForTab = useMemo(() => {
@@ -739,14 +746,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleDuplicateSlot = (slot: ScheduleSlot) => {
-    let nextDate = slot.date;
-    try {
-      const d = new Date(slot.date + 'T12:00:00');
-      d.setDate(d.getDate() + 7);
-      nextDate = d.toISOString().slice(0, 10);
-    } catch {
-      // fallback
-    }
+    const nextDate = slot.date ? addDaysToIsoDate(slot.date, 7) : '';
     setEditingSlotId(null);
     setSlotDate(nextDate);
     setDayOfWeek(slot.dayOfWeek || dayOfWeekFromDate(nextDate));
@@ -778,14 +778,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (sortedSchedule.length === 0) return;
     const defaultAddModes: Record<string, 'add' | 'replace'> = {};
     sortedSchedule.forEach((slot) => {
-      let nextDate = slot.date;
-      try {
-        const d = new Date(slot.date + 'T12:00:00');
-        d.setDate(d.getDate() + 7);
-        nextDate = d.toISOString().slice(0, 10);
-      } catch {
-        // fallback
-      }
+      const nextDate = slot.date ? addDaysToIsoDate(slot.date, 7) : '';
       const conds = getSlotConductors(slot);
       const resolvedDay = slot.dayOfWeek || dayOfWeekFromDate(nextDate);
       const safeTerritoryIds = Array.isArray(slot.territoryIds)
@@ -864,6 +857,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const kmlText = await extractKmlTextFromFile(file);
       const territories = parseTerritoriesKml(kmlText);
       setParsedTerritoriesPreview(territories);
+      setHasUploadedFile2(false);
       setImportStatusMsg(
         `✅ Archivo 1 leído: ${territories.length} territorio(s). Ahora suba el Archivo 2 (Manzanas / Casas).`
       );
@@ -893,6 +887,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setParsedTerritoriesPreview(updatedTerritories);
       setParsedBlocksPreview(blocks);
       setParsedPointsPreview(ruralAndAlertPoints);
+      setHasUploadedFile2(true);
       setImportStatusMsg(
         `✅ Archivo 2 vinculado: ${blocks.length} manzanas y ${ruralAndAlertPoints.length} casas/puntos unidos a los territorios.`
       );
@@ -923,6 +918,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setParsedTerritoriesPreview(updatedTerritories);
       setParsedBlocksPreview(blocks);
       setParsedPointsPreview(ruralAndAlertPoints);
+      setHasUploadedFile2(true);
       setImportStatusMsg(
         `✅ Prueba de 2 archivos lista: ${updatedTerritories.length} territorios del Archivo 1 unidos con ${blocks.length} manzanas y ${ruralAndAlertPoints.length} casas rurales del Archivo 2.`
       );
@@ -942,12 +938,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       parsedTerritoriesPreview,
       parsedBlocksPreview,
       parsedPointsPreview,
-      replaceExistingOnImport
+      replaceExistingOnImport,
+      hasUploadedFile2
     );
+    setParsedTerritoriesPreview([]);
+    setParsedBlocksPreview([]);
+    setParsedPointsPreview([]);
+    setFile1Name('');
+    setFile2Name('');
+    setHasUploadedFile2(false);
     setImportStatusMsg('🎉 ¡Mapas importados y guardados en la nube!');
   };
 
   const handleExportS13Csv = () => {
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const headers = [
       'Territorio',
       'Conductor Asignado',
@@ -958,13 +962,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       'Notas',
     ];
     const rows = db.s13History.map((r) => [
-      `"${r.territoryName}"`,
-      `"${r.assignedTo}"`,
-      r.startedAt,
-      r.completedAt,
+      esc(r.territoryName),
+      esc(r.assignedTo),
+      esc(r.startedAt),
+      esc(r.completedAt),
       r.totalBlocks,
       r.totalNotAtHomeResolved,
-      `"${r.notes || ''}"`,
+      esc(r.notes || ''),
     ]);
     const csvContent =
       '\uFEFF' +
@@ -1340,6 +1344,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const cid = e.target.value;
                       if (cid && !selectedConductorIds.includes(cid)) {
                         setSelectedConductorIds([...selectedConductorIds, cid]);
+                        setTerritoryAssignmentModes({});
                       }
                       setConductorToAdd('');
                     }}
@@ -1369,11 +1374,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </span>
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
                                 setSelectedConductorIds(
                                   selectedConductorIds.filter((x) => x !== cid)
-                                )
-                              }
+                                );
+                                setTerritoryAssignmentModes({});
+                              }}
                               className="w-5 h-5 rounded hover:bg-indigo-200 flex items-center justify-center cursor-pointer"
                               title="Quitar encargado"
                             >
@@ -1609,11 +1615,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
                               setSelectedTerritoryIds(
                                 selectedTerritoryIds.filter((x) => x !== id)
-                              )
-                            }
+                              );
+                              setTerritoryAssignmentModes((prev) => {
+                                const next = { ...prev };
+                                delete next[id];
+                                return next;
+                              });
+                            }}
                             className="w-5 h-5 rounded hover:bg-blue-200 flex items-center justify-center cursor-pointer"
                             title="Quitar"
                           >
@@ -2422,13 +2433,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         (p) =>
                           p.territoryId === t.id && p.category === 'no_visitar'
                       );
-                      const latestS13ForTerritory = db.s13History.find(
-                        (r) => r.territoryId === t.id
-                      );
-                      const lastCompletedDate =
-                        t.completedAt ||
-                        t.lastCompletedAt ||
-                        latestS13ForTerritory?.completedAt;
+                      const lastCompletedDate = getTerritoryLastCompletedDate(t);
                       const currentNoteDraft =
                         assignmentNotesDraft[t.id] ?? t.assignmentNotes ?? '';
                       const assignees = getTerritoryAssignees(t);

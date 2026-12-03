@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { Block, HousePoint, LatLngTuple, Territory } from '../types/territory';
+import { getLocalTodayIso } from './storageAndSync';
 
 /**
  * Lee el texto XML de un archivo .kml o descomprime el doc.kml de un archivo .kmz
@@ -152,8 +153,14 @@ export function parseBlockCodeAndTerritoryNumber(rawName: string): {
 export function parseTerritoriesKml(kmlText: string): Territory[] {
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(kmlText, 'text/xml');
+  if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
+    throw new Error('El archivo KML/XML está dañado o no tiene un formato válido.');
+  }
   const placemarks = Array.from(xmlDoc.getElementsByTagName('Placemark'));
   const territories: Territory[] = [];
+  const usedIds = new Set<string>();
+  const usedNumbers = new Set<number>();
+  const startedAtToday = getLocalTodayIso();
 
   placemarks.forEach((pm, index) => {
     const nameEl = pm.getElementsByTagName('name')[0];
@@ -171,18 +178,33 @@ export function parseTerritoriesKml(kmlText: string): Territory[] {
     if (polygon.length < 3) return;
 
     const extractedNum = extractTerritoryNumber(rawName);
-    const number = extractedNum ?? index + 1;
+    let number = extractedNum ?? index + 1;
+    if (extractedNum === null) {
+      while (usedNumbers.has(number)) {
+        number += 1;
+      }
+    }
+    let id = `terr-${number}`;
+    if (usedIds.has(id)) {
+      id = `terr-${number}-${index + 1}`;
+      while (usedIds.has(id)) {
+        id = `${id}x`;
+      }
+    }
+    usedIds.add(id);
+    usedNumbers.add(number);
+
     const isRuralByName = /rural|campo|quinta/i.test(rawName + ' ' + rawDesc);
 
     territories.push({
-      id: `terr-${number}`,
+      id,
       number,
       name: rawName.toLowerCase().includes('territorio') ? rawName : `Territorio ${rawName}`,
       description: rawDesc || undefined,
       type: isRuralByName ? 'rural' : 'urbano',
       status: 'en_curso',
       polygon,
-      startedAt: new Date().toISOString().slice(0, 10),
+      startedAt: startedAtToday,
     });
   });
 
@@ -250,6 +272,9 @@ export function parseBlocksAndHousesKml(
 } {
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(kmlText, 'text/xml');
+  if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
+    throw new Error('El archivo KML/XML está dañado o no tiene un formato válido.');
+  }
   const placemarks = Array.from(xmlDoc.getElementsByTagName('Placemark'));
 
   const blocks: Block[] = [];
@@ -353,10 +378,26 @@ export function parseBlocksAndHousesKml(
     }
   });
 
+  // Segunda pasada: vincular puntos que aparecieron antes que su manzana en el XML
+  const linkedPoints = ruralAndAlertPoints.map((p) => {
+    if (p.blockId) return p;
+    const matchingBlock = blocks.find(
+      (b) =>
+        b.territoryId === p.territoryId &&
+        isPointInPolygon([p.lat, p.lng], b.polygon)
+    );
+    if (!matchingBlock) return p;
+    return {
+      ...p,
+      blockId: matchingBlock.id,
+      blockCode: matchingBlock.code,
+    };
+  });
+
   // Ajustar automáticamente el tipo de cada territorio según lo que cayó adentro (urbano, rural o mixto)
   const updatedTerritories = territories.map((t) => {
     const terrBlocks = blocks.filter((b) => b.territoryId === t.id);
-    const terrRuralHouses = ruralAndAlertPoints.filter(
+    const terrRuralHouses = linkedPoints.filter(
       (p) => p.territoryId === t.id && p.category === 'casa_rural'
     );
     let type = t.type;
@@ -372,7 +413,7 @@ export function parseBlocksAndHousesKml(
 
   return {
     blocks,
-    ruralAndAlertPoints,
+    ruralAndAlertPoints: linkedPoints,
     updatedTerritories,
   };
 }

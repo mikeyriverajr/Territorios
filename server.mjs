@@ -45,14 +45,32 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST') {
+      const MAX_BODY_BYTES = 10 * 1024 * 1024;
       let body = '';
+      let tooLarge = false;
+      req.on('error', () => {
+        if (!res.headersSent) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false }));
+        }
+      });
       req.on('data', (chunk) => {
+        if (tooLarge) return;
         body += chunk;
+        if (Buffer.byteLength(body, 'utf-8') > MAX_BODY_BYTES) {
+          tooLarge = true;
+          res.statusCode = 413;
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
+          req.destroy();
+        }
       });
       req.on('end', () => {
+        if (tooLarge) return;
         try {
           JSON.parse(body);
-          fs.writeFileSync(CLOUD_DB_FILE, body, 'utf-8');
+          const tmpFile = `${CLOUD_DB_FILE}.tmp`;
+          fs.writeFileSync(tmpFile, body, 'utf-8');
+          fs.renameSync(tmpFile, CLOUD_DB_FILE);
           res.statusCode = 200;
           res.end(JSON.stringify({ ok: true }));
         } catch {
@@ -69,9 +87,27 @@ const server = http.createServer((req, res) => {
   }
 
   // Servir archivos estáticos de dist/
-  let safePath = path.normalize(url.pathname).replace(/^(\.\.[\/\\])+/, '');
-  let filePath = path.join(DIST_DIR, safePath);
+  let decodedPathname = '/';
+  try {
+    decodedPathname = decodeURIComponent(url.pathname);
+  } catch {
+    res.statusCode = 400;
+    res.end('Bad request');
+    return;
+  }
 
+  const relativePath = decodedPathname.replace(/^\/+/, '');
+  const requestedPath = path.resolve(DIST_DIR, relativePath);
+  if (
+    requestedPath !== DIST_DIR &&
+    !requestedPath.startsWith(DIST_DIR + path.sep)
+  ) {
+    res.statusCode = 403;
+    res.end('Forbidden');
+    return;
+  }
+
+  let filePath = requestedPath;
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     filePath = path.join(DIST_DIR, 'index.html');
   }

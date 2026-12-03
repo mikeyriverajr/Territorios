@@ -56,6 +56,15 @@ interface PublisherLightViewProps {
   onExitPreview?: () => void;
 }
 
+function escapeHtmlAttr(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   slot,
   personalTerritoryId,
@@ -78,7 +87,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   }, [territories, slot, personalTerritoryId]);
 
   const [activeTerritoryId, setActiveTerritoryId] = useState<string>(
-    assignedTerritories[0]?.id || territories[0]?.id || 'terr-1'
+    assignedTerritories[0]?.id || ''
   );
 
   // Vista satelital por defecto
@@ -87,9 +96,8 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   const activeTerritory = useMemo(
     () =>
       assignedTerritories.find((t) => t.id === activeTerritoryId) ||
-      assignedTerritories[0] ||
-      territories[0],
-    [assignedTerritories, territories, activeTerritoryId]
+      assignedTerritories[0],
+    [assignedTerritories, activeTerritoryId]
   );
 
   const territoryBlocks = useMemo(
@@ -189,7 +197,9 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
   // Calcular código único previsto (ej. 1A-1, 1A-2)
   const computeNextShortCode = (blockCode?: string) => {
-    const prefix = blockCode || `T${activeTerritory?.number ?? 1}`;
+    const prefix = blockCode
+      ? blockCode.toUpperCase()
+      : `T${activeTerritory?.number ?? 1}`;
     const sameGroup = territoryPoints.filter(
       (p) =>
         (blockCode ? p.blockCode === blockCode : !p.blockCode) &&
@@ -364,9 +374,9 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
       const pinIcon = L.divIcon({
         className: 'custom-house-pin',
-        html: `<div title="${pt.shortCode || ''} ${
-          pt.label
-        }" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#ffffff;border:2px solid #ffffff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,0.6);cursor:pointer;">
+        html: `<div title="${escapeHtmlAttr(
+          `${pt.shortCode || ''} ${pt.label}`.trim()
+        )}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#ffffff;border:2px solid #ffffff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,0.6);cursor:pointer;">
           ${displayNum}
         </div>`,
         iconSize: [22, 22],
@@ -428,6 +438,14 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         },
         { enableHighAccuracy: true, timeout: 5000 }
       );
+    } else {
+      const center = mapRef.current
+        ? ([
+            mapRef.current.getCenter().lat,
+            mapRef.current.getCenter().lng,
+          ] as LatLngTuple)
+        : getPolygonCentroid(activeTerritory.polygon);
+      openDraftAtCoordinates(center);
     }
   };
 
@@ -453,6 +471,31 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     setIsChangingBlock(false);
     setTimeout(() => setSavedToast(null), 4000);
   };
+
+  if (!activeTerritory) {
+    return (
+      <div className="min-h-screen bg-slate-900 text-white flex items-center justify-center p-4">
+        <div className="bg-slate-800 border border-slate-700 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center space-y-4 shadow-2xl">
+          <TerriMapLogo className="w-12 h-12 mx-auto" />
+          <h1 className="text-xl font-black">
+            No hay territorio disponible para este enlace
+          </h1>
+          <p className="text-sm text-slate-300">
+            Solicita al conductor del grupo que te comparta el enlace actualizado.
+          </p>
+          {onExitPreview && (
+            <button
+              type="button"
+              onClick={onExitPreview}
+              className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm cursor-pointer"
+            >
+              Volver
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
@@ -525,7 +568,12 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setActiveTerritoryId(t.id)}
+                onClick={() => {
+                  setActiveTerritoryId(t.id);
+                  setSelectedPointId(null);
+                  setFormDraft(null);
+                  setIsChangingBlock(false);
+                }}
                 className={`shrink-0 py-1.5 px-3 rounded-xl font-extrabold text-xs border-2 cursor-pointer transition ${
                   activeTerritory?.id === t.id
                     ? 'bg-blue-700 text-white border-blue-800 shadow-sm'

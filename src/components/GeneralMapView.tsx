@@ -117,6 +117,11 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
     [territories]
   );
 
+  const hasMapPolygons = useMemo(
+    () => sortedTerritories.some((t) => t.polygon.length >= 3),
+    [sortedTerritories]
+  );
+
   const territoryColorMap = useMemo(() => {
     const map = new Map<string, string>();
     sortedTerritories.forEach((t, idx) => {
@@ -177,7 +182,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
 
   // Inicializar mapa de solo lectura
   useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) return;
+    if (!hasMapPolygons || !mapContainerRef.current || mapRef.current) return;
 
     const firstWithPoly = sortedTerritories.find((t) => t.polygon.length >= 3);
     const initialCenter: LatLngTuple = firstWithPoly
@@ -232,7 +237,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       currentTileStyleRef.current = null;
       layerGroupRef.current = null;
     };
-  }, []);
+  }, [hasMapPolygons]);
 
   // Alternar capa Satélite / Calles sin parpadeo inicial
   useEffect(() => {
@@ -320,7 +325,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       });
     });
 
-  }, [sortedTerritories, territoryColorMap, selectedTerritoryId]);
+  }, [sortedTerritories, territoryColorMap, selectedTerritoryId, hasMapPolygons]);
 
   // Marcador GPS en vivo con haz de dirección (sin redibujar territorios)
   useEffect(() => {
@@ -331,7 +336,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       userHeading,
       userAccuracy
     );
-  }, [userGps, userHeading, userAccuracy]);
+  }, [userGps, userHeading, userAccuracy, hasMapPolygons]);
 
   const handleActivateGps = () => {
     if (typeof window === 'undefined' || !('geolocation' in navigator)) {

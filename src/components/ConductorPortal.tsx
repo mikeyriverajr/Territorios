@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Calendar,
@@ -163,6 +163,24 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
     })),
   ];
 
+  const NOTIFIED_PUSH_SESSION_KEY = 'terrimap_notified_push_ids_v1';
+  const notifiedIdsRef = useRef<Set<string> | null>(null);
+  if (notifiedIdsRef.current === null) {
+    let initialIds: string[] = [];
+    try {
+      const raw = sessionStorage.getItem(NOTIFIED_PUSH_SESSION_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          initialIds = parsed.filter((x): x is string => typeof x === 'string');
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    notifiedIdsRef.current = new Set(initialIds);
+  }
+
   // Notificaciones Push dirigidas a este conductor
   const myUnreadNotifications = pushNotifications.filter(
     (n) =>
@@ -170,13 +188,24 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
       !n.readByConductor
   );
 
-  // Disparar notificación nativa en el celular del conductor cuando llega un Push nuevo del Admin
+  // Disparar notificación nativa en el celular del conductor solo para notificaciones nuevas no mostradas
   useEffect(() => {
-    if (myUnreadNotifications.length > 0) {
-      const latest = myUnreadNotifications[0];
-      triggerBrowserNotification(latest.title, latest.body);
+    const notifiedSet = notifiedIdsRef.current!;
+    const unseen = myUnreadNotifications.filter((n) => !notifiedSet.has(n.id));
+    if (unseen.length > 0) {
+      const latest = unseen[0];
+      void triggerBrowserNotification(latest.title, latest.body);
+      myUnreadNotifications.forEach((n) => notifiedSet.add(n.id));
+      try {
+        sessionStorage.setItem(
+          NOTIFIED_PUSH_SESSION_KEY,
+          JSON.stringify(Array.from(notifiedSet))
+        );
+      } catch {
+        // Ignore storage errors
+      }
     }
-  }, [myUnreadNotifications.length]);
+  }, [myUnreadNotifications]);
 
   const handleCopyPublisherLink = async (key: string, link: string) => {
     await copyTextToClipboard(link);

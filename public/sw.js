@@ -1,4 +1,4 @@
-const CACHE_NAME = 'terrimap-pwa-v3';
+const CACHE_NAME = 'terrimap-pwa-v4';
 const TILE_CACHE_NAME = 'territorios-map-tiles-v1';
 
 self.addEventListener('install', (event) => {
@@ -36,6 +36,16 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // Never intercept or cache cloud sync / API requests
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.hostname.endsWith('.supabase.co') ||
+    url.pathname.includes('/rest/v1/')
+  ) {
+    return;
+  }
 
   // Cache map tiles (OpenStreetMap & Satellite) so territories viewed before leaving work offline in the field
   if (
@@ -61,16 +71,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first with cache fallback for app assets
-  if (event.request.method === 'GET') {
+  // Network-first with cache fallback for same-origin app assets
+  if (event.request.method === 'GET' && url.origin === self.location.origin) {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
           return response;
         })
-        .catch(() => caches.match(event.request).then((res) => res || caches.match('./index.html')))
+        .catch(() =>
+          caches.match(event.request).then((res) => {
+            if (res) return res;
+            if (event.request.mode === 'navigate') {
+              return caches.match('./index.html');
+            }
+            return Response.error();
+          })
+        )
     );
   }
 });
