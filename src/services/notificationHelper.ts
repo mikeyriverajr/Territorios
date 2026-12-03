@@ -1,9 +1,11 @@
 import {
   HousePoint,
+  LatLngTuple,
   PushNotificationTemplate,
   ScheduleSlot,
   Territory,
 } from '../types/territory';
+import { getDistanceMeters } from './kmlImporter';
 import { getSlotConductorLabel } from './storageAndSync';
 
 /**
@@ -11,6 +13,83 @@ import { getSlotConductorLabel } from './storageAndSync';
  */
 export function getGoogleMapsNavigationUrl(lat: number, lng: number): string {
   return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=walking`;
+}
+
+export function formatDistanceLabel(meters: number): string {
+  if (!Number.isFinite(meters) || meters < 0) return '';
+  if (meters < 1000) {
+    return `${Math.round(meters)} m`;
+  }
+  return `${(meters / 1000).toFixed(1)} km`;
+}
+
+/**
+ * Ordena una lista de coordenadas mediante vecino más cercano desde el origen GPS (o el primer punto).
+ */
+export function orderPointsByNearestRoute<
+  T extends { lat: number; lng: number }
+>(origin: LatLngTuple | null, points: T[]): T[] {
+  if (points.length <= 1) return [...points];
+  const remaining = [...points];
+  const ordered: T[] = [];
+
+  let currentCoords: LatLngTuple = origin
+    ? origin
+    : [remaining[0].lat, remaining[0].lng];
+
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const dist = getDistanceMeters(currentCoords, [
+        remaining[i].lat,
+        remaining[i].lng,
+      ]);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    const [chosen] = remaining.splice(bestIdx, 1);
+    ordered.push(chosen);
+    currentCoords = [chosen.lat, chosen.lng];
+  }
+
+  return ordered;
+}
+
+/**
+ * Genera una ruta a pie multi-parada en Google Maps (hasta 9 paradas).
+ */
+export function getGoogleMapsMultiStopRouteUrl(
+  origin: LatLngTuple | null,
+  points: Array<{ lat: number; lng: number }>
+): string {
+  if (points.length === 0) return '';
+  const ordered = orderPointsByNearestRoute(origin, points).slice(0, 9);
+  if (ordered.length === 1) {
+    return getGoogleMapsNavigationUrl(ordered[0].lat, ordered[0].lng);
+  }
+  const dest = ordered[ordered.length - 1];
+  const waypoints = ordered
+    .slice(0, -1)
+    .map((p) => `${p.lat},${p.lng}`)
+    .join('|');
+  const originParam = origin
+    ? `&origin=${origin[0]},${origin[1]}`
+    : '';
+  return `https://www.google.com/maps/dir/?api=1${originParam}&destination=${dest.lat},${dest.lng}&waypoints=${encodeURIComponent(
+    waypoints
+  )}&travelmode=walking`;
+}
+
+export function buildOverdueReminderWhatsAppMessage(
+  territoryName: string,
+  conductorName: string,
+  daysAssigned: number
+): string {
+  const greeting = conductorName ? `Hola ${conductorName}, ` : 'Hola, ';
+  return `${greeting}te consultamos cómo va el avance en *${territoryName}* (asignado hace ${daysAssigned} días). Si ya lo completaron o necesitan ayuda para terminarlo, avísanos o márcalo en TerriMap. ¡Muchas gracias!`;
 }
 
 /**

@@ -22,6 +22,46 @@ const MIME_TYPES = {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
+  // Endpoint de lectura restringida para publicadores (/api/publisher-state)
+  if (url.pathname === '/api/publisher-state' && req.method === 'GET') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    if (!fs.existsSync(CLOUD_DB_FILE)) {
+      res.statusCode = 200;
+      res.end('null');
+      return;
+    }
+    try {
+      const fullDb = JSON.parse(fs.readFileSync(CLOUD_DB_FILE, 'utf-8'));
+      const slotId = url.searchParams.get('grupo') || url.searchParams.get('salida');
+      const terrId = url.searchParams.get('territorio');
+      const slot = slotId
+        ? (fullDb.schedule || []).find((s) => s.id === slotId)
+        : undefined;
+      const allowedIds = new Set(
+        slot?.territoryIds || (terrId ? [terrId] : [])
+      );
+      const scoped = {
+        ...fullDb,
+        adminPin: '',
+        conductors: [],
+        s13History: [],
+        pushNotifications: [],
+        customLocations: [],
+        schedule: slot ? [slot] : [],
+        territories: (fullDb.territories || []).filter((t) => allowedIds.has(t.id)),
+        blocks: (fullDb.blocks || []).filter((b) => allowedIds.has(b.territoryId)),
+        housePoints: (fullDb.housePoints || []).filter((h) => allowedIds.has(h.territoryId)),
+      };
+      res.statusCode = 200;
+      res.end(JSON.stringify(scoped));
+    } catch {
+      res.statusCode = 200;
+      res.end('null');
+    }
+    return;
+  }
+
   // Endpoint de sincronización en la nube (/api/cloud-state)
   if (url.pathname === '/api/cloud-state') {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');

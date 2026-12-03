@@ -19,12 +19,27 @@ const STORAGE_KEY = 'territorios_congregacion_db_v3';
 const SUPABASE_CONFIG_KEY = 'territorios_supabase_config_v1';
 const AUTH_SESSION_KEY = 'territorios_auth_session_v1';
 const PENDING_CLOUD_PUSH_KEY = 'territorios_pending_cloud_push_v1';
+export const PUBLISHER_STORAGE_KEY = 'territorios_publisher_cache_v1';
+const PUBLISHER_PENDING_MUTATIONS_KEY = 'terrimap_publisher_pending_mutations_v1';
+export const DB_MERGED_EVENT = 'terrimap:db-merged';
 
 export function getLocalTodayIso(date: Date = new Date()): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+export function getLocalTimeOfDay(date: Date = new Date()): {
+  time: string;
+  timeOfDay: 'mañana' | 'tarde' | 'noche';
+} {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const hour = date.getHours();
+  const timeOfDay =
+    hour < 12 ? 'mañana' : hour < 19 ? 'tarde' : 'noche';
+  return { time: `${hh}:${mm}`, timeOfDay };
 }
 
 export function addDaysToIsoDate(iso: string, days: number): string {
@@ -36,7 +51,8 @@ export function addDaysToIsoDate(iso: string, days: number): string {
 export interface StoredAuthSession {
   role: 'admin' | 'conductor';
   conductorId?: string;
-  pin: string;
+  verifier?: string;
+  pin?: string;
 }
 
 export function loadSavedAuthSession(): StoredAuthSession | null {
@@ -44,16 +60,20 @@ export function loadSavedAuthSession(): StoredAuthSession | null {
     const raw = localStorage.getItem(AUTH_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredAuthSession>;
+    const hasVerifier =
+      typeof parsed.verifier === 'string' && parsed.verifier.trim().length > 0;
+    const hasLegacyPin =
+      typeof parsed.pin === 'string' && parsed.pin.trim().length > 0;
     if (
       (parsed.role === 'admin' || parsed.role === 'conductor') &&
-      typeof parsed.pin === 'string' &&
-      parsed.pin.trim().length > 0
+      (hasVerifier || hasLegacyPin)
     ) {
       return {
         role: parsed.role,
         conductorId:
           typeof parsed.conductorId === 'string' ? parsed.conductorId : undefined,
-        pin: parsed.pin.trim(),
+        verifier: hasVerifier ? parsed.verifier!.trim() : undefined,
+        pin: hasLegacyPin ? parsed.pin!.trim() : undefined,
       };
     }
     return null;
@@ -680,6 +700,19 @@ export function sanitizeDatabase(parsed: Partial<AppDatabase>): AppDatabase {
       })
     : [];
 
+  const nowMs = Date.now();
+  const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+  const cleanedDeletedIds: Record<string, string> = {};
+  if (parsed.deletedIds && typeof parsed.deletedIds === 'object') {
+    for (const [k, ts] of Object.entries(parsed.deletedIds)) {
+      if (typeof ts !== 'string') continue;
+      const ms = Date.parse(ts);
+      if (!Number.isNaN(ms) && nowMs - ms <= THIRTY_DAYS_MS) {
+        cleanedDeletedIds[k] = ts;
+      }
+    }
+  }
+
   return {
     ...blank,
     ...parsed,
@@ -704,6 +737,7 @@ export function sanitizeDatabase(parsed: Partial<AppDatabase>): AppDatabase {
       : [],
     s13History: Array.isArray(parsed.s13History) ? parsed.s13History : [],
     offlineQueue: Array.isArray(parsed.offlineQueue) ? parsed.offlineQueue : [],
+    deletedIds: cleanedDeletedIds,
     lastUpdated: parsed.lastUpdated || new Date().toISOString(),
   };
 }
@@ -776,6 +810,312 @@ export async function pushDatabaseToSupabase(
   }
 }
 
+export type SyncState = 'synced' | 'syncing' | 'offline' | 'error';
+
+export interface SyncStatusSnapshot {
+  state: SyncState;
+  pendingCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  isOnline: boolean;
+}
+
+const initialOnline =
+  typeof navigator !== 'undefined' ? navigator.onLine : true;
+
+let syncStatusSnapshot: SyncStatusSnapshot = {
+  state: initialOnline ? 'synced' : 'offline',
+  pendingCount: 0,
+  lastSyncedAt: null,
+  lastError: null,
+  isOnline: initialOnline,
+};
+
+const syncStatusListeners = new Set<(s: SyncStatusSnapshot) => void>();
+
+function emitSyncStatus(patch: Partial<SyncStatusSnapshot>): void {
+  const isOnline =
+    patch.isOnline !== undefined
+      ? patch.isOnline
+      : typeof navigator !== 'undefined'
+      ? navigator.onLine
+      : syncStatusSnapshot.isOnline;
+  syncStatusSnapshot = {
+    ...syncStatusSnapshot,
+    ...patch,
+    isOnline,
+  };
+  if (!syncStatusSnapshot.isOnline && syncStatusSnapshot.state !== 'syncing') {
+    syncStatusSnapshot = { ...syncStatusSnapshot, state: 'offline' };
+  }
+  syncStatusListeners.forEach((listener) => {
+    try {
+      listener(syncStatusSnapshot);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function getSyncStatusSnapshot(): SyncStatusSnapshot {
+  return syncStatusSnapshot;
+}
+
+export function subscribeSyncStatus(
+  listener: (s: SyncStatusSnapshot) => void
+): () => void {
+  syncStatusListeners.add(listener);
+  listener(syncStatusSnapshot);
+  return () => {
+    syncStatusListeners.delete(listener);
+  };
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    emitSyncStatus({
+      isOnline: true,
+      state: getPendingCloudPushFlag() ? 'syncing' : 'synced',
+      lastError: null,
+    });
+  });
+  window.addEventListener('offline', () => {
+    emitSyncStatus({
+      isOnline: false,
+      state: 'offline',
+    });
+  });
+}
+
+export function recordDeletion(
+  db: AppDatabase,
+  prefix: string,
+  id: string
+): AppDatabase {
+  if (!id) return db;
+  return {
+    ...db,
+    deletedIds: {
+      ...(db.deletedIds || {}),
+      [`${prefix}:${id}`]: new Date().toISOString(),
+    },
+  };
+}
+
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function mergeHousePoints(localPt: HousePoint, remotePt: HousePoint): HousePoint {
+  const localMs = parseIsoMs(localPt.updatedAt || localPt.createdAt);
+  const remoteMs = parseIsoMs(remotePt.updatedAt || remotePt.createdAt);
+  const base = remoteMs >= localMs ? remotePt : localPt;
+
+  const attemptMap = new Map<string, HousePoint['attempts'][number]>();
+  for (const att of [...(localPt.attempts || []), ...(remotePt.attempts || [])]) {
+    if (!att) continue;
+    const key = `${att.date}|${att.time || ''}|${att.outcome}|${att.note || ''}`;
+    if (!attemptMap.has(key)) {
+      attemptMap.set(key, att);
+    }
+  }
+  const mergedAttempts = Array.from(attemptMap.values()).sort((a, b) =>
+    `${a.date} ${a.time || ''}`.localeCompare(`${b.date} ${b.time || ''}`)
+  );
+
+  return {
+    ...base,
+    attempts: mergedAttempts,
+    updatedAt:
+      new Date(Math.max(localMs, remoteMs) || Date.now()).toISOString(),
+  };
+}
+
+function mergeById<T extends { id: string; updatedAt?: string }>(
+  localArr: T[],
+  remoteArr: T[],
+  prefix: string,
+  deletedIds: Record<string, string>,
+  localFallbackTs: string,
+  remoteFallbackTs: string,
+  customMerge?: (localItem: T, remoteItem: T) => T
+): T[] {
+  const localMap = new Map<string, T>();
+  const remoteMap = new Map<string, T>();
+  for (const item of localArr) {
+    if (item?.id) localMap.set(item.id, item);
+  }
+  for (const item of remoteArr) {
+    if (item?.id) remoteMap.set(item.id, item);
+  }
+
+  const allIds = new Set<string>([...localMap.keys(), ...remoteMap.keys()]);
+  const result: T[] = [];
+
+  for (const id of allIds) {
+    const localItem = localMap.get(id);
+    const remoteItem = remoteMap.get(id);
+    const delMs = parseIsoMs(deletedIds[`${prefix}:${id}`]);
+
+    let winner: T | undefined;
+    let winnerMs = 0;
+
+    if (localItem && remoteItem) {
+      const lMs = parseIsoMs(localItem.updatedAt || localFallbackTs);
+      const rMs = parseIsoMs(remoteItem.updatedAt || remoteFallbackTs);
+      winner = customMerge
+        ? customMerge(localItem, remoteItem)
+        : rMs > lMs
+        ? remoteItem
+        : localItem;
+      winnerMs = Math.max(lMs, rMs);
+    } else if (localItem) {
+      winner = localItem;
+      winnerMs = parseIsoMs(localItem.updatedAt || localFallbackTs);
+    } else if (remoteItem) {
+      winner = remoteItem;
+      winnerMs = parseIsoMs(remoteItem.updatedAt || remoteFallbackTs);
+    }
+
+    if (!winner) continue;
+    if (delMs > 0 && delMs >= winnerMs) {
+      continue;
+    }
+    result.push(winner);
+  }
+
+  return result;
+}
+
+/**
+ * Combina dos estados completos de la base de datos por entidad y timestamp,
+ * preservando intentos de casas y respetando eliminaciones (tombstones).
+ */
+export function mergeDatabases(
+  localRaw: AppDatabase,
+  remoteRaw: AppDatabase
+): AppDatabase {
+  const local = sanitizeDatabase(localRaw);
+  const remote = sanitizeDatabase(remoteRaw);
+
+  const mergedDeletedIds: Record<string, string> = {
+    ...(local.deletedIds || {}),
+  };
+  for (const [key, ts] of Object.entries(remote.deletedIds || {})) {
+    const existingMs = parseIsoMs(mergedDeletedIds[key]);
+    const incomingMs = parseIsoMs(ts);
+    if (incomingMs > existingMs) {
+      mergedDeletedIds[key] = ts;
+    }
+  }
+
+  const localTs = local.lastUpdated || new Date(0).toISOString();
+  const remoteTs = remote.lastUpdated || new Date(0).toISOString();
+  const remoteWinsScalars = parseIsoMs(remoteTs) > parseIsoMs(localTs);
+  const scalarSource = remoteWinsScalars ? remote : local;
+
+  const mergedTerritories = mergeById(
+    local.territories,
+    remote.territories,
+    'terr',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  ).sort((a, b) => a.number - b.number);
+
+  const mergedBlocks = mergeById(
+    local.blocks,
+    remote.blocks,
+    'blk',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  );
+
+  const mergedHousePoints = mergeById(
+    local.housePoints,
+    remote.housePoints,
+    'hp',
+    mergedDeletedIds,
+    localTs,
+    remoteTs,
+    mergeHousePoints
+  ).sort((a, b) =>
+    (b.updatedAt || b.createdAt || '').localeCompare(
+      a.updatedAt || a.createdAt || ''
+    )
+  );
+
+  const mergedConductors = mergeById(
+    local.conductors,
+    remote.conductors,
+    'cond',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  );
+
+  const mergedSchedule = mergeById(
+    local.schedule,
+    remote.schedule,
+    'slot',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  );
+
+  const mergedLocations = mergeById(
+    local.customLocations || [],
+    remote.customLocations || [],
+    'loc',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  );
+
+  const mergedPush = mergeById(
+    local.pushNotifications,
+    remote.pushNotifications,
+    'push',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  ).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  const mergedS13 = mergeById(
+    local.s13History,
+    remote.s13History,
+    's13',
+    mergedDeletedIds,
+    localTs,
+    remoteTs
+  ).sort((a, b) =>
+    `${b.completedAt || ''} ${b.id}`.localeCompare(
+      `${a.completedAt || ''} ${a.id}`
+    )
+  );
+
+  const maxUpdatedMs = Math.max(parseIsoMs(localTs), parseIsoMs(remoteTs));
+
+  return sanitizeDatabase({
+    ...scalarSource,
+    isConfigured: Boolean(local.isConfigured || remote.isConfigured),
+    conductors: mergedConductors,
+    territories: mergedTerritories,
+    blocks: mergedBlocks,
+    housePoints: mergedHousePoints,
+    schedule: mergedSchedule,
+    customLocations: mergedLocations,
+    pushNotifications: mergedPush,
+    s13History: mergedS13,
+    offlineQueue: local.offlineQueue || [],
+    deletedIds: mergedDeletedIds,
+    lastUpdated: new Date(maxUpdatedMs || Date.now()).toISOString(),
+  });
+}
+
 let latestPendingPushDb: AppDatabase | null = null;
 let isPushingToCloud = false;
 let lastLocalSaveVersion = 0;
@@ -824,9 +1164,50 @@ export function isCloudNewerThanLocal(
   return cloudMs > localMs;
 }
 
+async function fetchRawCloudDatabase(): Promise<AppDatabase | null> {
+  try {
+    const supa = loadCloudConfig();
+    if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
+      const cleanUrl = supa.supabaseUrl.trim().replace(/\/$/, '');
+      const cleanKey = supa.supabaseAnonKey.trim();
+      const rowId = getSupabaseRowId(supa);
+      const res = await fetch(
+        `${cleanUrl}/rest/v1/congregation_state?id=eq.${encodeURIComponent(
+          rowId
+        )}&select=payload`,
+        {
+          headers: {
+            apikey: cleanKey,
+            Authorization: `Bearer ${cleanKey}`,
+          },
+          cache: 'no-store',
+        }
+      );
+      if (res.ok) {
+        const rows = await res.json();
+        if (Array.isArray(rows) && rows[0]?.payload) {
+          return sanitizeDatabase(rows[0].payload as AppDatabase);
+        }
+      }
+      return null;
+    }
+
+    const res = await fetch('/api/cloud-state', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as AppDatabase | null;
+    if (data && data.isConfigured) {
+      return sanitizeDatabase(data);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function flushCloudPushQueue(): Promise<void> {
   if (isPushingToCloud || typeof window === 'undefined') return;
   isPushingToCloud = true;
+  emitSyncStatus({ state: 'syncing', lastError: null });
   try {
     while (latestPendingPushDb) {
       const nextToPush = latestPendingPushDb;
@@ -837,25 +1218,68 @@ async function flushCloudPushQueue(): Promise<void> {
         }
         continue;
       }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setPendingCloudPushFlag(true);
+        emitSyncStatus({
+          state: 'offline',
+          isOnline: false,
+          pendingCount: Math.max(1, nextToPush.offlineQueue?.length || 0),
+        });
+        continue;
+      }
+
+      let dbReadyToPush = nextToPush;
+      const remoteBeforePush = await fetchRawCloudDatabase();
+      if (remoteBeforePush && remoteBeforePush.isConfigured) {
+        const merged = mergeDatabases(nextToPush, remoteBeforePush);
+        const mergedWithCurrentTs: AppDatabase = {
+          ...merged,
+          lastUpdated: new Date(
+            Math.max(
+              Date.now(),
+              parseIsoMs(nextToPush.lastUpdated),
+              parseIsoMs(remoteBeforePush.lastUpdated) + 1
+            )
+          ).toISOString(),
+        };
+        dbReadyToPush = mergedWithCurrentTs;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedWithCurrentTs));
+        } catch {
+          // Ignore storage errors
+        }
+        if (mergedWithCurrentTs.lastUpdated !== nextToPush.lastUpdated) {
+          window.dispatchEvent(
+            new CustomEvent(DB_MERGED_EVENT, { detail: mergedWithCurrentTs })
+          );
+        }
+      }
+
       const supa = loadCloudConfig();
       let pushedOk = false;
+      let pushErrorMsg: string | null = null;
       if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
         try {
-          const res = await pushDatabaseToSupabase(nextToPush, supa);
+          const res = await pushDatabaseToSupabase(dbReadyToPush, supa);
           pushedOk = res.ok;
+          pushErrorMsg = res.ok ? null : res.error || 'Error de Supabase';
         } catch {
           pushedOk = false;
+          pushErrorMsg = 'Error de red con Supabase';
         }
       } else {
         try {
           const res = await fetch('/api/cloud-state', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(nextToPush),
+            body: JSON.stringify(dbReadyToPush),
           });
           pushedOk = res.ok;
+          pushErrorMsg = res.ok ? null : `HTTP ${res.status}`;
         } catch {
           pushedOk = false;
+          pushErrorMsg = 'Sin conexión con el servidor';
         }
       }
 
@@ -863,8 +1287,22 @@ async function flushCloudPushQueue(): Promise<void> {
         if (!latestPendingPushDb) {
           setPendingCloudPushFlag(false);
         }
+        emitSyncStatus({
+          state: 'synced',
+          pendingCount: 0,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        });
       } else {
         setPendingCloudPushFlag(true);
+        emitSyncStatus({
+          state:
+            typeof navigator !== 'undefined' && !navigator.onLine
+              ? 'offline'
+              : 'error',
+          pendingCount: Math.max(1, dbReadyToPush.offlineQueue?.length || 0),
+          lastError: pushErrorMsg,
+        });
       }
     }
   } finally {
@@ -917,6 +1355,13 @@ export function saveDatabase(db: AppDatabase): AppDatabase {
 
   if (updated.isConfigured) {
     setPendingCloudPushFlag(true);
+    emitSyncStatus({
+      state:
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'offline'
+          : 'syncing',
+      pendingCount: Math.max(1, updated.offlineQueue?.length || 0),
+    });
   }
   enqueueCloudPush(updated);
 
@@ -934,61 +1379,76 @@ export async function fetchCloudDatabase(): Promise<AppDatabase | null> {
       return null;
     }
     const localDb = loadDatabase();
-    if (
-      localDb.isConfigured &&
-      !isCloudNewerThanLocal(remoteDb.lastUpdated, localDb.lastUpdated)
-    ) {
+    let nextDb: AppDatabase;
+    if (localDb.isConfigured && remoteDb.isConfigured) {
+      const localHadNewer = isCloudNewerThanLocal(
+        localDb.lastUpdated,
+        remoteDb.lastUpdated
+      );
+      const remoteIsNewer = isCloudNewerThanLocal(
+        remoteDb.lastUpdated,
+        localDb.lastUpdated
+      );
+      if (!remoteIsNewer && !localHadNewer) {
+        emitSyncStatus({
+          state: 'synced',
+          pendingCount: 0,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        });
+        return null;
+      }
+      nextDb = mergeDatabases(localDb, remoteDb);
+    } else if (remoteDb.isConfigured) {
+      nextDb = remoteDb;
+    } else {
       return null;
     }
+
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(remoteDb));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDb));
     } catch (e) {
       console.error('Error actualizando almacenamiento local:', e);
     }
-    return remoteDb;
+    emitSyncStatus({
+      state: 'synced',
+      pendingCount: 0,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null,
+    });
+    return nextDb;
   };
 
   try {
-    // 1. Si hay Supabase activo (por variables de entorno o ajuste manual), consultar ahí
-    const supa = loadCloudConfig();
-    if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
-      const cleanUrl = supa.supabaseUrl.trim().replace(/\/$/, '');
-      const cleanKey = supa.supabaseAnonKey.trim();
-      const rowId = getSupabaseRowId(supa);
-      const res = await fetch(
-        `${cleanUrl}/rest/v1/congregation_state?id=eq.${encodeURIComponent(
-          rowId
-        )}&select=payload`,
-        {
-          headers: {
-            apikey: cleanKey,
-            Authorization: `Bearer ${cleanKey}`,
-          },
-          cache: 'no-store',
-        }
-      );
-      if (res.ok) {
-        const rows = await res.json();
-        if (Array.isArray(rows) && rows[0]?.payload) {
-          const remoteDb = sanitizeDatabase(rows[0].payload as AppDatabase);
-          return acceptRemoteDb(remoteDb);
-        }
+    const remoteDb = await fetchRawCloudDatabase();
+    if (!remoteDb || !remoteDb.isConfigured) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        emitSyncStatus({ isOnline: false, state: 'offline' });
       }
       return null;
     }
-
-    // 2. Respaldo: consultar el servidor en la nube integrado (/api/cloud-state)
-    const res = await fetch('/api/cloud-state', { cache: 'no-store' });
-    if (!res.ok) return null;
-    const data = (await res.json()) as AppDatabase | null;
-    if (data && data.isConfigured) {
-      const sanitized = sanitizeDatabase(data);
-      return acceptRemoteDb(sanitized);
-    }
-    return null;
+    return acceptRemoteDb(remoteDb);
   } catch {
+    emitSyncStatus({
+      state:
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'offline'
+          : 'error',
+    });
     return null;
   }
+}
+
+export async function forceSyncNow(): Promise<AppDatabase | null> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    emitSyncStatus({ isOnline: false, state: 'offline' });
+    return null;
+  }
+  emitSyncStatus({ state: 'syncing', lastError: null });
+  if (hasFailedCloudPush()) {
+    await retryPendingCloudPush();
+  }
+  return await fetchCloudDatabase();
 }
 
 export function appendSyncAction(
@@ -1018,6 +1478,7 @@ export function markWholeTerritoryCompleted(
   const territory = db.territories.find((t) => t.id === territoryId);
   if (!territory) return db;
 
+  const nowIso = new Date().toISOString();
   const todayStr = getLocalTodayIso();
   const terrBlocks = db.blocks.filter((b) => b.territoryId === territoryId);
   const terrPoints = db.housePoints.filter((p) => p.territoryId === territoryId);
@@ -1038,6 +1499,7 @@ export function markWholeTerritoryCompleted(
           completedAt: todayStr,
           lastCompletedAt: todayStr,
           lastConductor: firstAssignee || t.lastConductor,
+          updatedAt: nowIso,
         }
       : t
   );
@@ -1051,6 +1513,7 @@ export function markWholeTerritoryCompleted(
           completedAt: todayStr,
           lastCompletedAt: todayStr,
           lastConductor: conductorName || firstAssignee || b.lastConductor,
+          updatedAt: nowIso,
         }
       : b
   );
@@ -1065,6 +1528,7 @@ export function markWholeTerritoryCompleted(
     totalBlocks: terrBlocks.length,
     totalNotAtHomeResolved: resolvedCount,
     notes: 'Marcado como completado',
+    updatedAt: nowIso,
   };
 
   return saveDatabase({
@@ -1080,6 +1544,7 @@ export function resetTerritoryForNewCycle(
   territoryId: string,
   newConductor?: string
 ): AppDatabase {
+  const nowIso = new Date().toISOString();
   const todayStr = getLocalTodayIso();
 
   const updatedTerritories = db.territories.map((t) => {
@@ -1095,6 +1560,7 @@ export function resetTerritoryForNewCycle(
         newConductor && newConductor !== 'Administrador'
           ? newConductor
           : t.lastConductor,
+      updatedAt: nowIso,
     };
   });
 
@@ -1106,14 +1572,20 @@ export function resetTerritoryForNewCycle(
           lastWorkedAt: undefined,
           completedAt: undefined,
           lastCompletedAt: b.completedAt || b.lastWorkedAt || b.lastCompletedAt,
+          updatedAt: nowIso,
         }
       : b
   );
 
+  const nextDeletedIds = { ...(db.deletedIds || {}) };
   const updatedPoints = db.housePoints
     .filter((p) => {
       if (p.territoryId !== territoryId) return true;
-      return p.category === 'no_visitar' || p.category === 'casa_rural';
+      const keep = p.category === 'no_visitar' || p.category === 'casa_rural';
+      if (!keep) {
+        nextDeletedIds[`hp:${p.id}`] = nowIso;
+      }
+      return keep;
     })
     .map((p) => {
       if (p.territoryId === territoryId && p.category === 'casa_rural') {
@@ -1121,6 +1593,7 @@ export function resetTerritoryForNewCycle(
           ...p,
           status: 'pendiente' as HousePointStatus,
           attempts: [],
+          updatedAt: nowIso,
         };
       }
       return p;
@@ -1131,6 +1604,7 @@ export function resetTerritoryForNewCycle(
     territories: updatedTerritories,
     blocks: updatedBlocks,
     housePoints: updatedPoints,
+    deletedIds: nextDeletedIds,
   });
 }
 
@@ -1147,6 +1621,7 @@ export function completeAndReturnTerritory(
   const territory = db.territories.find((t) => t.id === territoryId);
   if (!territory) return db;
 
+  const nowIso = new Date().toISOString();
   const todayStr = getLocalTodayIso();
   const terrBlocks = db.blocks.filter((b) => b.territoryId === territoryId);
   const terrPoints = db.housePoints.filter((p) => p.territoryId === territoryId);
@@ -1169,6 +1644,7 @@ export function completeAndReturnTerritory(
     totalBlocks: terrBlocks.length,
     totalNotAtHomeResolved: resolvedCount,
     notes: 'Completado y devuelto por el conductor',
+    updatedAt: nowIso,
   };
 
   const updatedTerritories = db.territories.map((t) =>
@@ -1184,10 +1660,12 @@ export function completeAndReturnTerritory(
           assignedToName: undefined,
           assignedAt: undefined,
           assignmentNotes: undefined,
+          updatedAt: nowIso,
         }
       : t
   );
 
+  const nextDeletedIds = { ...(db.deletedIds || {}) };
   const updatedSchedule = (db.schedule || []).reduce<ScheduleSlot[]>(
     (acc, s) => {
       const origIds = Array.isArray(s.territoryIds) ? s.territoryIds : [];
@@ -1196,9 +1674,14 @@ export function completeAndReturnTerritory(
         ? origIds.filter((id) => id !== territoryId)
         : origIds;
       if (hadTerritory && nextIds.length === 0) {
+        nextDeletedIds[`slot:${s.id}`] = nowIso;
         return acc;
       }
-      acc.push(hadTerritory ? { ...s, territoryIds: nextIds } : s);
+      acc.push(
+        hadTerritory
+          ? { ...s, territoryIds: nextIds, updatedAt: nowIso }
+          : s
+      );
       return acc;
     },
     []
@@ -1209,6 +1692,7 @@ export function completeAndReturnTerritory(
     territories: updatedTerritories,
     schedule: updatedSchedule,
     s13History: [newS13Record, ...db.s13History],
+    deletedIds: nextDeletedIds,
   });
 }
 
@@ -1469,3 +1953,494 @@ export async function connectAndFetchFromSupabase(
     };
   }
 }
+
+/**
+ * Filtra una base de datos para entregar a enlaces de publicadores (?grupo= / ?territorio=)
+ * únicamente los territorios, manzanas y casas permitidos, eliminando PINs e historial S-13.
+ */
+export function stripSensitiveDataForPublisher(
+  db: AppDatabase,
+  slotId: string | null,
+  territoryId: string | null
+): AppDatabase {
+  const sanitized = sanitizeDatabase(db);
+  const matchedSlot = slotId
+    ? sanitized.schedule.find((s) => s.id === slotId)
+    : undefined;
+  const allowedTerrIds = new Set<string>(
+    matchedSlot?.territoryIds || (territoryId ? [territoryId] : [])
+  );
+
+  return sanitizeDatabase({
+    ...sanitized,
+    isConfigured: sanitized.isConfigured,
+    adminPin: '',
+    conductors: [],
+    s13History: [],
+    pushNotifications: [],
+    customLocations: [],
+    schedule: matchedSlot ? [matchedSlot] : [],
+    territories: sanitized.territories.filter((t) => allowedTerrIds.has(t.id)),
+    blocks: sanitized.blocks.filter((b) => allowedTerrIds.has(b.territoryId)),
+    housePoints: sanitized.housePoints.filter((p) =>
+      allowedTerrIds.has(p.territoryId)
+    ),
+  });
+}
+
+export function loadPublisherCache(): AppDatabase {
+  try {
+    const raw = localStorage.getItem(PUBLISHER_STORAGE_KEY);
+    if (!raw) return getBlankLiveDatabase();
+    return sanitizeDatabase(JSON.parse(raw) as Partial<AppDatabase>);
+  } catch {
+    return getBlankLiveDatabase();
+  }
+}
+
+export function savePublisherCache(scopedDb: AppDatabase): void {
+  try {
+    localStorage.setItem(PUBLISHER_STORAGE_KEY, JSON.stringify(scopedDb));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface PublisherHouseMutation {
+  type: 'add' | 'update_status' | 'edit';
+  point: HousePoint;
+  blockInProgressId?: string;
+  todayStr: string;
+}
+
+function loadPendingPublisherMutations(): PublisherHouseMutation[] {
+  try {
+    const raw = localStorage.getItem(PUBLISHER_PENDING_MUTATIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingPublisherMutations(list: PublisherHouseMutation[]): void {
+  try {
+    if (list.length === 0) {
+      localStorage.removeItem(PUBLISHER_PENDING_MUTATIONS_KEY);
+    } else {
+      localStorage.setItem(PUBLISHER_PENDING_MUTATIONS_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function applyPublisherMutationToFullDb(
+  fullDb: AppDatabase,
+  mutation: PublisherHouseMutation
+): AppDatabase {
+  const nowIso = mutation.point.updatedAt || new Date().toISOString();
+  const exists = fullDb.housePoints.some((p) => p.id === mutation.point.id);
+  let nextPoints: HousePoint[];
+
+  if (exists) {
+    nextPoints = fullDb.housePoints.map((p) =>
+      p.id === mutation.point.id ? mergeHousePoints(p, mutation.point) : p
+    );
+  } else {
+    nextPoints = [mutation.point, ...fullDb.housePoints];
+  }
+
+  const nextBlocks = mutation.blockInProgressId
+    ? fullDb.blocks.map((b) =>
+        b.id === mutation.blockInProgressId && b.status === 'pendiente'
+          ? {
+              ...b,
+              status: 'en_progreso' as BlockStatus,
+              lastWorkedAt: mutation.todayStr,
+              updatedAt: nowIso,
+            }
+          : b
+      )
+    : fullDb.blocks;
+
+  return {
+    ...fullDb,
+    housePoints: nextPoints,
+    blocks: nextBlocks,
+    lastUpdated: new Date(
+      Math.max(Date.now(), parseIsoMs(fullDb.lastUpdated) + 1)
+    ).toISOString(),
+  };
+}
+
+export async function fetchPublisherScopedDatabase(
+  slotId: string | null,
+  territoryId: string | null
+): Promise<AppDatabase | null> {
+  try {
+    const supa = loadCloudConfig();
+    if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
+      const cleanUrl = supa.supabaseUrl.trim().replace(/\/$/, '');
+      const cleanKey = supa.supabaseAnonKey.trim();
+      const rowId = getSupabaseRowId(supa);
+
+      // Intentar RPC con alcance restringido si está instalada en Supabase
+      try {
+        const rpcRes = await fetch(
+          `${cleanUrl}/rest/v1/rpc/get_publisher_view`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: cleanKey,
+              Authorization: `Bearer ${cleanKey}`,
+            },
+            body: JSON.stringify({
+              p_congregation_id: rowId,
+              p_slot_id: slotId,
+              p_territory_id: territoryId,
+            }),
+            cache: 'no-store',
+          }
+        );
+        if (rpcRes.ok) {
+          const payload = (await rpcRes.json()) as AppDatabase | null;
+          if (payload && payload.isConfigured) {
+            const scoped = stripSensitiveDataForPublisher(
+              payload,
+              slotId,
+              territoryId
+            );
+            savePublisherCache(scoped);
+            emitSyncStatus({
+              state: 'synced',
+              pendingCount: loadPendingPublisherMutations().length,
+              lastSyncedAt: new Date().toISOString(),
+              lastError: null,
+            });
+            return scoped;
+          }
+        }
+      } catch {
+        // Fallback al método estándar si la RPC no existe o falla
+      }
+
+      const rawDb = await fetchRawCloudDatabase();
+      if (rawDb && rawDb.isConfigured) {
+        const scoped = stripSensitiveDataForPublisher(
+          rawDb,
+          slotId,
+          territoryId
+        );
+        savePublisherCache(scoped);
+        emitSyncStatus({
+          state: 'synced',
+          pendingCount: loadPendingPublisherMutations().length,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        });
+        return scoped;
+      }
+      return null;
+    }
+
+    // Servidor local (/api/publisher-state o fallback a /api/cloud-state)
+    const params = new URLSearchParams();
+    if (slotId) params.set('grupo', slotId);
+    if (territoryId) params.set('territorio', territoryId);
+
+    const scopedRes = await fetch(`/api/publisher-state?${params.toString()}`, {
+      cache: 'no-store',
+    });
+    if (scopedRes.ok) {
+      const data = (await scopedRes.json()) as AppDatabase | null;
+      if (data && data.isConfigured) {
+        const scoped = stripSensitiveDataForPublisher(data, slotId, territoryId);
+        savePublisherCache(scoped);
+        emitSyncStatus({
+          state: 'synced',
+          pendingCount: loadPendingPublisherMutations().length,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        });
+        return scoped;
+      }
+    }
+
+    const rawDb = await fetchRawCloudDatabase();
+    if (rawDb && rawDb.isConfigured) {
+      const scoped = stripSensitiveDataForPublisher(rawDb, slotId, territoryId);
+      savePublisherCache(scoped);
+      emitSyncStatus({
+        state: 'synced',
+        pendingCount: loadPendingPublisherMutations().length,
+        lastSyncedAt: new Date().toISOString(),
+        lastError: null,
+      });
+      return scoped;
+    }
+    return null;
+  } catch {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitSyncStatus({ isOnline: false, state: 'offline' });
+    }
+    return null;
+  }
+}
+
+async function sendSinglePublisherMutation(
+  mutation: PublisherHouseMutation
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  const supa = loadCloudConfig();
+  if (supa.enabled && supa.supabaseUrl && supa.supabaseAnonKey) {
+    const cleanUrl = supa.supabaseUrl.trim().replace(/\/$/, '');
+    const cleanKey = supa.supabaseAnonKey.trim();
+    const rowId = getSupabaseRowId(supa);
+
+    try {
+      const rpcRes = await fetch(
+        `${cleanUrl}/rest/v1/rpc/publisher_upsert_house_point`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: cleanKey,
+            Authorization: `Bearer ${cleanKey}`,
+          },
+          body: JSON.stringify({
+            p_congregation_id: rowId,
+            p_point: mutation.point,
+            p_block_id: mutation.blockInProgressId || null,
+            p_today: mutation.todayStr,
+          }),
+        }
+      );
+      if (rpcRes.ok) {
+        return true;
+      }
+    } catch {
+      // Fallback si la RPC no está instalada
+    }
+
+    const fullRemote = await fetchRawCloudDatabase();
+    if (!fullRemote || !fullRemote.isConfigured) return false;
+    const updatedFull = applyPublisherMutationToFullDb(fullRemote, mutation);
+    const pushRes = await pushDatabaseToSupabase(updatedFull, supa);
+    return pushRes.ok;
+  }
+
+  const fullRemote = await fetchRawCloudDatabase();
+  if (!fullRemote || !fullRemote.isConfigured) return false;
+  const updatedFull = applyPublisherMutationToFullDb(fullRemote, mutation);
+  try {
+    const res = await fetch('/api/cloud-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updatedFull),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function flushPendingPublisherMutations(): Promise<void> {
+  const queue = loadPendingPublisherMutations();
+  if (queue.length === 0) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    emitSyncStatus({
+      isOnline: false,
+      state: 'offline',
+      pendingCount: queue.length,
+    });
+    return;
+  }
+
+  emitSyncStatus({ state: 'syncing', pendingCount: queue.length });
+  const remaining: PublisherHouseMutation[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const ok = await sendSinglePublisherMutation(queue[i]);
+    if (!ok) {
+      remaining.push(...queue.slice(i));
+      break;
+    }
+  }
+  savePendingPublisherMutations(remaining);
+  emitSyncStatus({
+    state: remaining.length === 0 ? 'synced' : 'error',
+    pendingCount: remaining.length,
+    lastSyncedAt: remaining.length === 0 ? new Date().toISOString() : undefined,
+    lastError:
+      remaining.length > 0 ? 'Pendiente de sincronizar con la nube' : null,
+  });
+}
+
+export async function pushPublisherHouseMutation(
+  mutation: PublisherHouseMutation
+): Promise<{ ok: boolean }> {
+  emitSyncStatus({
+    state:
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'offline'
+        : 'syncing',
+    pendingCount: loadPendingPublisherMutations().length + 1,
+  });
+
+  const ok = await sendSinglePublisherMutation(mutation);
+  if (ok) {
+    await flushPendingPublisherMutations();
+    emitSyncStatus({
+      state: 'synced',
+      pendingCount: loadPendingPublisherMutations().length,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: null,
+    });
+    return { ok: true };
+  }
+
+  const nextQueue = [...loadPendingPublisherMutations(), mutation];
+  savePendingPublisherMutations(nextQueue);
+  emitSyncStatus({
+    state:
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'offline'
+        : 'error',
+    pendingCount: nextQueue.length,
+    lastError: 'Guardado localmente; se enviará al recuperar señal.',
+  });
+  return { ok: false };
+}
+
+export const SECURE_SUPABASE_SQL = `-- Opcional: Funciones RPC seguras para enlaces de Publicadores (?grupo= / ?territorio=)
+-- Evita que los enlaces de publicadores descarguen PINs, historial S-13 o territorios ajenos.
+create or replace function public.get_publisher_view(
+  p_congregation_id text,
+  p_slot_id text default null,
+  p_territory_id text default null
+)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_payload jsonb;
+  v_slot jsonb;
+  v_terr_ids jsonb;
+begin
+  select payload into v_payload
+  from public.congregation_state
+  where id = coalesce(nullif(trim(p_congregation_id), ''), 'main');
+
+  if v_payload is null then
+    return null;
+  end if;
+
+  if p_slot_id is not null and p_slot_id <> '' then
+    select elem into v_slot
+    from jsonb_array_elements(coalesce(v_payload->'schedule', '[]'::jsonb)) elem
+    where elem->>'id' = p_slot_id
+    limit 1;
+    v_terr_ids := coalesce(v_slot->'territoryIds', '[]'::jsonb);
+  elsif p_territory_id is not null and p_territory_id <> '' then
+    v_slot := null;
+    v_terr_ids := jsonb_build_array(p_territory_id);
+  else
+    return null;
+  end if;
+
+  return jsonb_build_object(
+    'isConfigured', coalesce(v_payload->'isConfigured', 'true'::jsonb),
+    'congregationName', coalesce(v_payload->'congregationName', '""'::jsonb),
+    'adminPin', '""'::jsonb,
+    'conductors', '[]'::jsonb,
+    's13History', '[]'::jsonb,
+    'pushNotifications', '[]'::jsonb,
+    'customLocations', '[]'::jsonb,
+    'notificationTemplates', '[]'::jsonb,
+    'offlineQueue', '[]'::jsonb,
+    'lastUpdated', coalesce(v_payload->'lastUpdated', to_jsonb(now())),
+    'schedule', case when v_slot is not null then jsonb_build_array(v_slot) else '[]'::jsonb end,
+    'territories', coalesce((
+      select jsonb_agg(t)
+      from jsonb_array_elements(coalesce(v_payload->'territories', '[]'::jsonb)) t
+      where t->>'id' in (select jsonb_array_elements_text(v_terr_ids))
+    ), '[]'::jsonb),
+    'blocks', coalesce((
+      select jsonb_agg(b)
+      from jsonb_array_elements(coalesce(v_payload->'blocks', '[]'::jsonb)) b
+      where b->>'territoryId' in (select jsonb_array_elements_text(v_terr_ids))
+    ), '[]'::jsonb),
+    'housePoints', coalesce((
+      select jsonb_agg(h)
+      from jsonb_array_elements(coalesce(v_payload->'housePoints', '[]'::jsonb)) h
+      where h->>'territoryId' in (select jsonb_array_elements_text(v_terr_ids))
+    ), '[]'::jsonb)
+  );
+end;
+$$;
+
+create or replace function public.publisher_upsert_house_point(
+  p_congregation_id text,
+  p_point jsonb,
+  p_block_id text default null,
+  p_today text default null
+)
+returns boolean
+language plpgsql
+security definer
+as $$
+declare
+  v_id text := coalesce(nullif(trim(p_congregation_id), ''), 'main');
+  v_payload jsonb;
+  v_point_id text := p_point->>'id';
+  v_points jsonb;
+  v_blocks jsonb;
+  v_now text := to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+begin
+  select payload into v_payload from public.congregation_state where id = v_id for update;
+  if v_payload is null or v_point_id is null then
+    return false;
+  end if;
+
+  if coalesce(p_point->>'category', '') = 'no_visitar' then
+    return false;
+  end if;
+
+  select coalesce(jsonb_agg(elem), '[]'::jsonb) into v_points
+  from jsonb_array_elements(coalesce(v_payload->'housePoints', '[]'::jsonb)) elem
+  where elem->>'id' <> v_point_id;
+
+  v_points := jsonb_build_array(p_point) || v_points;
+
+  if p_block_id is not null and p_block_id <> '' then
+    select coalesce(jsonb_agg(
+      case
+        when b->>'id' = p_block_id and b->>'status' = 'pendiente' then
+          b || jsonb_build_object('status', 'en_progreso', 'lastWorkedAt', coalesce(p_today, ''), 'updatedAt', v_now)
+        else b
+      end
+    ), '[]'::jsonb) into v_blocks
+    from jsonb_array_elements(coalesce(v_payload->'blocks', '[]'::jsonb)) b;
+  else
+    v_blocks := coalesce(v_payload->'blocks', '[]'::jsonb);
+  end if;
+
+  v_payload := jsonb_set(v_payload, '{housePoints}', v_points);
+  v_payload := jsonb_set(v_payload, '{blocks}', v_blocks);
+  v_payload := jsonb_set(v_payload, '{lastUpdated}', to_jsonb(v_now));
+
+  update public.congregation_state
+  set payload = v_payload, updated_at = now()
+  where id = v_id;
+
+  return true;
+end;
+$$;
+
+grant execute on function public.get_publisher_view(text, text, text) to anon, authenticated;
+grant execute on function public.publisher_upsert_house_point(text, jsonb, text, text) to anon, authenticated;`;

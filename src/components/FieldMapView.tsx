@@ -6,11 +6,14 @@ import {
   CheckCircle2,
   Clock,
   Crosshair,
+  Edit3,
   ExternalLink,
   Home,
   Layers,
   MapPin,
+  Move,
   Navigation,
+  Route,
   Share2,
   ShieldAlert,
   Trash2,
@@ -26,7 +29,7 @@ import {
   ScheduleSlot,
   Territory,
 } from '../types/territory';
-import { getPolygonCentroid } from '../services/kmlImporter';
+import { getDistanceMeters, getPolygonCentroid } from '../services/kmlImporter';
 import { compareBlockCodes } from '../services/mapGeometry';
 import {
   findBlockForCoordinates,
@@ -37,6 +40,8 @@ import {
   buildPublisherLinkWhatsAppMessage,
   buildPublisherTerritoryWhatsAppMessage,
   copyTextToClipboard,
+  formatDistanceLabel,
+  getGoogleMapsMultiStopRouteUrl,
   getGoogleMapsNavigationUrl,
   getPublisherGroupLink,
   getPublisherTerritoryLink,
@@ -48,6 +53,7 @@ import {
   removeGpsMarkerFromMap,
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
+import { OfflineDownloadButton } from './OfflineDownloadButton';
 
 interface FieldMapViewProps {
   territories: Territory[];
@@ -73,6 +79,18 @@ interface FieldMapViewProps {
     pointId: string,
     newStatus: HousePointStatus,
     note?: string
+  ) => void;
+  onEditHousePoint?: (
+    pointId: string,
+    updates: {
+      label?: string;
+      notes?: string;
+      category?: HousePointCategory;
+      lat?: number;
+      lng?: number;
+      blockId?: string;
+      blockCode?: string;
+    }
   ) => void;
   onDeleteHousePoint: (pointId: string) => void;
   onUpdateBlockStatus: (
@@ -123,6 +141,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   onBack,
   onAddHousePoint,
   onUpdateHouseStatus,
+  onEditHousePoint,
   onDeleteHousePoint,
   onUpdateBlockStatus,
   onCompleteWholeTerritory,
@@ -200,6 +219,20 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     useState<boolean>(false);
   const [isChangingBlock, setIsChangingBlock] = useState<boolean>(false);
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [sortNotAtHomeByDistance, setSortNotAtHomeByDistance] =
+    useState<boolean>(false);
+  const [movingPointId, setMovingPointId] = useState<string | null>(null);
+  const [movingCoords, setMovingCoords] = useState<LatLngTuple | null>(null);
+  const [editingPointDraft, setEditingPointDraft] = useState<{
+    id: string;
+    label: string;
+    notes: string;
+    category: HousePointCategory;
+    blockId?: string;
+    blockCode?: string;
+  } | null>(null);
+  const [isChangingEditBlock, setIsChangingEditBlock] =
+    useState<boolean>(false);
 
   const {
     coords: userGps,
@@ -350,6 +383,10 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
     const handleMapClick = (e: L.LeafletMouseEvent) => {
       if (!activeTerritory) return;
+      if (movingPointId) {
+        setMovingCoords([e.latlng.lat, e.latlng.lng]);
+        return;
+      }
       setSelectedPointId(null);
       setIsChangingBlock(false);
       const coords: LatLngTuple = [e.latlng.lat, e.latlng.lng];
@@ -374,7 +411,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     return () => {
       map.off('click', handleMapClick);
     };
-  }, [activeTerritory, blocks]);
+  }, [activeTerritory, blocks, movingPointId]);
 
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -466,9 +503,13 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
         fillOpacity: 0.22,
       }).addTo(group);
 
-      // Tocar dentro de una manzana abre el registro directamente en ese punto
+      // Tocar dentro de una manzana abre el registro directamente en ese punto (o mueve el pin activo)
       poly.on('click', (e: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(e);
+        if (movingPointId) {
+          setMovingCoords([e.latlng.lat, e.latlng.lng]);
+          return;
+        }
         setIsChangingBlock(false);
         setSelectedPointId(null);
         setNewPointDraft({
@@ -525,25 +566,42 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
         bg = '#2563eb';
       }
 
-      const isSelected = pt.id === selectedPointId;
-      const ring = isSelected
+      const isMovingThis = pt.id === movingPointId;
+      const isSelected = pt.id === selectedPointId || isMovingThis;
+      const ring = isMovingThis
+        ? 'box-shadow:0 0 0 4px #38bdf8, 0 4px 12px rgba(0,0,0,0.7);transform:scale(1.2);'
+        : isSelected
         ? 'box-shadow:0 0 0 3px #fde047, 0 2px 8px rgba(0,0,0,0.6);'
         : 'box-shadow:0 2px 6px rgba(0,0,0,0.6);';
 
       const markerIcon = L.divIcon({
         className: 'custom-house-pin',
-        html: `<div title="${escapeHtmlAttr(pt.shortCode || '')}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#fff;border:2px solid #fff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:pointer;${ring}">${label}</div>`,
+        html: `<div title="${escapeHtmlAttr(pt.shortCode || '')}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#fff;border:2px solid #fff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:${
+          isMovingThis ? 'grab' : 'pointer'
+        };${ring}">${label}</div>`,
         iconSize: [22, 22],
         iconAnchor: [11, 11],
       });
 
-      const marker = L.marker([pt.lat, pt.lng], { icon: markerIcon }).addTo(
-        group
-      );
-      marker.on('click', (e: L.LeafletMouseEvent) => {
-        L.DomEvent.stopPropagation(e);
-        setSelectedPointId(pt.id);
-      });
+      const markerCoords: LatLngTuple =
+        isMovingThis && movingCoords ? movingCoords : [pt.lat, pt.lng];
+      const marker = L.marker(markerCoords, {
+        icon: markerIcon,
+        draggable: isMovingThis,
+      }).addTo(group);
+
+      if (isMovingThis) {
+        marker.on('dragend', () => {
+          const pos = marker.getLatLng();
+          setMovingCoords([pos.lat, pos.lng]);
+        });
+      } else {
+        marker.on('click', (e: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(e);
+          if (movingPointId) return;
+          setSelectedPointId(pt.id);
+        });
+      }
     });
 
   }, [
@@ -552,6 +610,8 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     territoryBlocks,
     territoryPoints,
     selectedPointId,
+    movingPointId,
+    movingCoords,
   ]);
 
   // Marcador GPS dedicado (se mueve y rota en vivo sin redibujar polígonos)
@@ -673,6 +733,56 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       });
     }
     setTimeout(() => setGpsStatusText(''), 4000);
+  };
+
+  const displayedPendingNotAtHome = useMemo(() => {
+    if (!sortNotAtHomeByDistance || !userGps) return pendingNotAtHome;
+    return [...pendingNotAtHome].sort(
+      (a, b) =>
+        getDistanceMeters(userGps, [a.lat, a.lng]) -
+        getDistanceMeters(userGps, [b.lat, b.lng])
+    );
+  }, [pendingNotAtHome, sortNotAtHomeByDistance, userGps]);
+
+  const multiStopRouteUrl = useMemo(
+    () => getGoogleMapsMultiStopRouteUrl(userGps, pendingNotAtHome),
+    [userGps, pendingNotAtHome]
+  );
+
+  const handleSaveEditedPoint = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPointDraft || !onEditHousePoint) return;
+    onEditHousePoint(editingPointDraft.id, {
+      label: editingPointDraft.label,
+      notes: editingPointDraft.notes,
+      category: editingPointDraft.category,
+      blockId: editingPointDraft.blockId,
+      blockCode: editingPointDraft.blockCode,
+    });
+    setEditingPointDraft(null);
+    setIsChangingEditBlock(false);
+  };
+
+  const handleConfirmMovePoint = () => {
+    if (!movingPointId || !movingCoords || !onEditHousePoint || !activeTerritory) {
+      setMovingPointId(null);
+      setMovingCoords(null);
+      return;
+    }
+    const matched = findBlockForCoordinates(
+      blocks,
+      activeTerritory.id,
+      movingCoords
+    );
+    onEditHousePoint(movingPointId, {
+      lat: movingCoords[0],
+      lng: movingCoords[1],
+      blockId: matched?.id,
+      blockCode: matched?.code,
+    });
+    setSelectedPointId(movingPointId);
+    setMovingPointId(null);
+    setMovingCoords(null);
   };
 
   const handleSaveNewPoint = (e: React.FormEvent) => {
@@ -1142,6 +1252,176 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
         </div>
       )}
 
+      {/* MODAL PARA EDITAR UN PUNTO EXISTENTE */}
+      {editingPointDraft && (
+        <div className="fixed inset-0 z-[2000] bg-slate-900/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <form
+            onSubmit={handleSaveEditedPoint}
+            className="bg-white rounded-t-3xl sm:rounded-2xl max-w-lg w-full max-h-[92vh] overflow-y-auto shadow-2xl border-t-4 sm:border-2 border-blue-900 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <span className="text-xs font-extrabold uppercase tracking-wider text-blue-800">
+                  Editar Casa Registrada
+                </span>
+                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                  <h3 className="text-xl font-black text-slate-900 leading-tight">
+                    {editingPointDraft.blockCode
+                      ? `Manzana ${editingPointDraft.blockCode}`
+                      : activeTerritory.name}
+                  </h3>
+                  {territoryBlocks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setIsChangingEditBlock(!isChangingEditBlock)
+                      }
+                      className="px-2.5 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-blue-700 font-extrabold text-xs cursor-pointer border border-slate-300 transition"
+                    >
+                      {isChangingEditBlock ? 'Cerrar' : 'Cambiar'}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPointDraft(null);
+                  setIsChangingEditBlock(false);
+                }}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-6 h-6" />
+              </button>
+            </div>
+
+            {isChangingEditBlock && territoryBlocks.length > 0 && (
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5">
+                <label className="block text-xs font-extrabold uppercase text-slate-600">
+                  Seleccionar Manzana:
+                </label>
+                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                  {territoryBlocks.map((b) => (
+                    <button
+                      type="button"
+                      key={b.id}
+                      onClick={() => {
+                        setEditingPointDraft({
+                          ...editingPointDraft,
+                          blockId: b.id,
+                          blockCode: b.code,
+                        });
+                        setIsChangingEditBlock(false);
+                      }}
+                      className={`px-3 py-1 rounded-lg font-extrabold text-xs border cursor-pointer transition ${
+                        editingPointDraft.blockCode === b.code
+                          ? 'bg-blue-700 text-white border-blue-800 shadow-xs'
+                          : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {b.code}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
+                Categoría:
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { key: 'no_en_casa', label: '🏠 No en Casa' },
+                    { key: 'casa_rural', label: '🏡 Rural' },
+                    { key: 'no_visitar', label: '🛑 NO VISITAR' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() =>
+                      setEditingPointDraft({
+                        ...editingPointDraft,
+                        category: opt.key,
+                      })
+                    }
+                    className={`p-2.5 rounded-xl border-2 font-extrabold text-xs text-center cursor-pointer ${
+                      editingPointDraft.category === opt.key
+                        ? opt.key === 'no_visitar'
+                          ? 'bg-red-600 text-white border-red-700'
+                          : opt.key === 'casa_rural'
+                          ? 'bg-blue-700 text-white border-blue-800'
+                          : 'bg-amber-500 text-white border-amber-600'
+                        : 'bg-slate-50 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                Dirección / Descripción:
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={editingPointDraft.label}
+                onChange={(e) =>
+                  setEditingPointDraft({
+                    ...editingPointDraft,
+                    label: e.target.value,
+                  })
+                }
+                className="w-full px-3.5 py-3 rounded-xl border-2 border-slate-300 focus:border-blue-600 focus:outline-none text-base font-semibold"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                Nota adicional (Opcional):
+              </label>
+              <input
+                type="text"
+                value={editingPointDraft.notes}
+                onChange={(e) =>
+                  setEditingPointDraft({
+                    ...editingPointDraft,
+                    notes: e.target.value,
+                  })
+                }
+                placeholder="Nota breve (sin datos personales)..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+
+            <div className="flex gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPointDraft(null);
+                  setIsChangingEditBlock(false);
+                }}
+                className="w-1/3 py-3 rounded-xl border-2 border-slate-300 font-bold text-slate-700 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="w-2/3 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-black text-base shadow-md cursor-pointer"
+              >
+                Guardar Cambios
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* COLUMNA IZQUIERDA: MAPA INTERACTIVO */}
       <div className="relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col">
         {/* Encabezado limpio en una sola fila */}
@@ -1191,15 +1471,21 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleSharePublisherLink}
-            title="Copiar y compartir link para publicadores por WhatsApp"
-            className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700 font-extrabold text-xs cursor-pointer shadow-2xs transition"
-          >
-            <Share2 className="w-3.5 h-3.5 shrink-0" />
-            <span>{copiedPubLink ? '¡Link copiado!' : 'Link Publicadores'}</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <OfflineDownloadButton
+              territories={[activeTerritory]}
+              variant="compact"
+            />
+            <button
+              type="button"
+              onClick={handleSharePublisherLink}
+              title="Copiar y compartir link para publicadores por WhatsApp"
+              className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700 font-extrabold text-xs cursor-pointer shadow-2xs transition"
+            >
+              <Share2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{copiedPubLink ? '¡Link copiado!' : 'Link Publicadores'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Barra visible de pestañas/píldoras cuando la salida o asignación tiene más de un mapa */}
@@ -1279,12 +1565,36 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
           {/* Fila flotante superior: aviso táctil + botón Satélite/Calles */}
           <div className="absolute top-2.5 left-12 right-2.5 z-[1000] flex items-center justify-between gap-2 pointer-events-none">
-            <div className="bg-slate-900/80 backdrop-blur-xs text-white px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold shadow-md border border-white/15 flex items-center gap-1.5 min-w-0">
-              <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="truncate">
-                Toque una casa en el mapa para anotar
-              </span>
-            </div>
+            {movingPointId ? (
+              <div className="pointer-events-auto bg-amber-500 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-black shadow-lg border-2 border-white flex items-center gap-2 flex-wrap">
+                <Move className="w-3.5 h-3.5 shrink-0" />
+                <span>Arrastra el pin o toca el mapa para moverlo</span>
+                <button
+                  type="button"
+                  onClick={handleConfirmMovePoint}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-extrabold text-[11px] cursor-pointer"
+                >
+                  Guardar posición
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMovingPointId(null);
+                    setMovingCoords(null);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/80 text-slate-900 font-bold text-[11px] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+              </div>
+            ) : (
+              <div className="bg-slate-900/80 backdrop-blur-xs text-white px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold shadow-md border border-white/15 flex items-center gap-1.5 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  Toque una casa en el mapa para anotar
+                </span>
+              </div>
+            )}
 
             <button
               type="button"
@@ -1401,22 +1711,78 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-xs text-slate-400">
+              {selectedPoint.category !== 'no_visitar' &&
+                selectedPoint.attempts.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {selectedPoint.attempts.slice(-4).map((att, idx) => (
+                      <span
+                        key={`${att.date}-${idx}`}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                          att.outcome === 'atendido'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-slate-100 text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {att.date.slice(5).replace('-', '/')}
+                        {att.timeOfDay ? ` · ${att.timeOfDay}` : ''}
+                        {att.time ? ` (${att.time})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 text-xs text-slate-500 flex-wrap">
                 <span>
                   {selectedPoint.category === 'no_visitar'
                     ? 'Dirección permanente'
-                    : `Intentos registrados: ${selectedPoint.attempts.length}`}
+                    : `Intentos: ${selectedPoint.attempts.length}`}
                 </span>
-                <button
-                  onClick={() => {
-                    onDeleteHousePoint(selectedPoint.id);
-                    setSelectedPointId(null);
-                  }}
-                  className="text-red-600 hover:underline inline-flex items-center gap-1 font-semibold cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Borrar punto
-                </button>
+                <div className="flex items-center gap-2.5">
+                  {onEditHousePoint && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsChangingEditBlock(false);
+                          setEditingPointDraft({
+                            id: selectedPoint.id,
+                            label: selectedPoint.label,
+                            notes: selectedPoint.notes || '',
+                            category: selectedPoint.category,
+                            blockId: selectedPoint.blockId,
+                            blockCode: selectedPoint.blockCode,
+                          });
+                        }}
+                        className="text-blue-700 hover:underline inline-flex items-center gap-1 font-bold cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        Editar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMovingPointId(selectedPoint.id);
+                          setMovingCoords([selectedPoint.lat, selectedPoint.lng]);
+                          setSelectedPointId(null);
+                        }}
+                        className="text-amber-700 hover:underline inline-flex items-center gap-1 font-bold cursor-pointer"
+                      >
+                        <Move className="w-3.5 h-3.5" />
+                        Mover pin
+                      </button>
+                    </>
+                  )}
+                  <button
+                    onClick={() => {
+                      onDeleteHousePoint(selectedPoint.id);
+                      setSelectedPointId(null);
+                    }}
+                    className="text-red-600 hover:underline inline-flex items-center gap-1 font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Borrar
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1478,11 +1844,50 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
           {/* 2. Lista de casas "No en Casa" pendientes */}
           <div className="space-y-2.5">
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-              {activeTerritory.type === 'rural'
-                ? `Casas Rurales (${ruralHouses.length})`
-                : `Casas "No en Casa" (${pendingNotAtHome.length})`}
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                {activeTerritory.type === 'rural'
+                  ? `Casas Rurales (${ruralHouses.length})`
+                  : `Casas "No en Casa" (${pendingNotAtHome.length})`}
+              </h3>
+
+              {activeTerritory.type !== 'rural' &&
+                pendingNotAtHome.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !sortNotAtHomeByDistance;
+                        if (next && !userGps) {
+                          startGpsTracking();
+                        }
+                        setSortNotAtHomeByDistance(next);
+                      }}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
+                        sortNotAtHomeByDistance
+                          ? 'bg-blue-700 text-white border-blue-800'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                      }`}
+                      title="Ordenar por distancia desde tu GPS actual"
+                    >
+                      <Crosshair className="w-3 h-3" />
+                      <span>Más cercanas</span>
+                    </button>
+                    {multiStopRouteUrl && (
+                      <a
+                        href={multiStopRouteUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1"
+                        title="Abrir ruta a pie en Google Maps (hasta 9 paradas)"
+                      >
+                        <Route className="w-3 h-3" />
+                        <span>Ruta a pie</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+            </div>
 
             {activeTerritory.type === 'rural' ? (
               ruralHouses.length === 0 ? (
@@ -1541,55 +1946,77 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
-                {pendingNotAtHome.map((pt) => (
-                  <div
-                    key={pt.id}
-                    onClick={() => {
-                      setSelectedPointId(pt.id);
-                      mapInstanceRef.current?.setView([pt.lat, pt.lng], 17);
-                    }}
-                    className="p-3 rounded-xl bg-amber-50/80 border-2 border-amber-300 hover:border-amber-500 cursor-pointer transition space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block text-xs font-black px-2 py-0.5 rounded bg-amber-500 text-white mr-1.5">
-                          #{pt.shortCode || pt.blockCode || 'S/N'}
-                        </span>
-                        <span className="font-extrabold text-sm text-slate-900">
-                          {pt.label}
-                        </span>
-                        {pt.notes && (
-                          <div className="text-xs text-slate-600 mt-0.5">
-                            {pt.notes}
-                          </div>
-                        )}
+                {displayedPendingNotAtHome.map((pt) => {
+                  const distanceLabel = userGps
+                    ? formatDistanceLabel(
+                        getDistanceMeters(userGps, [pt.lat, pt.lng])
+                      )
+                    : '';
+                  const lastAttempt = pt.attempts?.[pt.attempts.length - 1];
+                  return (
+                    <div
+                      key={pt.id}
+                      onClick={() => {
+                        setSelectedPointId(pt.id);
+                        mapInstanceRef.current?.setView([pt.lat, pt.lng], 17);
+                      }}
+                      className="p-3 rounded-xl bg-amber-50/80 border-2 border-amber-300 hover:border-amber-500 cursor-pointer transition space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="inline-block text-xs font-black px-2 py-0.5 rounded bg-amber-500 text-white mr-1.5">
+                            #{pt.shortCode || pt.blockCode || 'S/N'}
+                          </span>
+                          <span className="font-extrabold text-sm text-slate-900">
+                            {pt.label}
+                          </span>
+                          {(distanceLabel || lastAttempt?.timeOfDay) && (
+                            <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                              {distanceLabel && (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-900 text-[10px] font-extrabold">
+                                  📍 {distanceLabel}
+                                </span>
+                              )}
+                              {lastAttempt?.timeOfDay && (
+                                <span className="px-1.5 py-0.5 rounded bg-white text-slate-700 border border-amber-200 text-[10px] font-bold">
+                                  Últ: {lastAttempt.timeOfDay}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {pt.notes && (
+                            <div className="text-xs text-slate-600 mt-0.5">
+                              {pt.notes}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <a
+                          href={getGoogleMapsNavigationUrl(pt.lat, pt.lng)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex-1 py-2 px-2.5 bg-blue-700 hover:bg-blue-800 text-white font-bold text-xs rounded-lg flex items-center justify-center gap-1"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          Cómo llegar (Maps)
+                        </a>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUpdateHouseStatus(pt.id, 'atendido');
+                          }}
+                          className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Ya atendió
+                        </button>
                       </div>
                     </div>
-
-                    <div className="flex items-center gap-2">
-                      <a
-                        href={getGoogleMapsNavigationUrl(pt.lat, pt.lng)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="flex-1 py-2 px-2.5 bg-blue-700 hover:bg-blue-800 text-white font-bold text-xs rounded-lg flex items-center justify-center gap-1"
-                      >
-                        <Navigation className="w-3.5 h-3.5" />
-                        Cómo llegar (Maps)
-                      </a>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onUpdateHouseStatus(pt.id, 'atendido');
-                        }}
-                        className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        Ya atendió
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

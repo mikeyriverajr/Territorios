@@ -4,12 +4,15 @@ import {
   Check,
   CheckCircle2,
   Crosshair,
+  Edit3,
   ExternalLink,
   HelpCircle,
   Home,
   Layers,
   MapPin,
+  Move,
   Navigation,
+  Route,
   X,
 } from 'lucide-react';
 import {
@@ -20,14 +23,22 @@ import {
   ScheduleSlot,
   Territory,
 } from '../types/territory';
-import { getPolygonCentroid, isPointInPolygon } from '../services/kmlImporter';
+import {
+  getDistanceMeters,
+  getPolygonCentroid,
+  isPointInPolygon,
+} from '../services/kmlImporter';
 import { compareBlockCodes } from '../services/mapGeometry';
 import {
   findBlockForCoordinates,
   getSlotConductorLabel,
   getTerritoryAssignees,
 } from '../services/storageAndSync';
-import { getGoogleMapsNavigationUrl } from '../services/notificationHelper';
+import {
+  formatDistanceLabel,
+  getGoogleMapsMultiStopRouteUrl,
+  getGoogleMapsNavigationUrl,
+} from '../services/notificationHelper';
 import { HelpCenterModal } from './HelpCenterModal';
 import { TerriMapLogo } from './TerriMapLogo';
 import { useLiveGps } from '../hooks/useLiveGps';
@@ -36,6 +47,8 @@ import {
   removeGpsMarkerFromMap,
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
+import { SyncStatusPill } from './SyncStatusPill';
+import { OfflineDownloadButton } from './OfflineDownloadButton';
 
 interface PublisherLightViewProps {
   slot?: ScheduleSlot | null;
@@ -53,6 +66,18 @@ interface PublisherLightViewProps {
     notes?: string;
   }) => void;
   onMarkHouseVisited: (pointId: string, newStatus: HousePointStatus) => void;
+  onEditHousePoint?: (
+    pointId: string,
+    updates: {
+      label?: string;
+      notes?: string;
+      lat?: number;
+      lng?: number;
+      blockId?: string;
+      blockCode?: string;
+    }
+  ) => void;
+  onForceSync?: () => Promise<void> | void;
   onExitPreview?: () => void;
 }
 
@@ -73,6 +98,8 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   housePoints,
   onAddNotAtHome,
   onMarkHouseVisited,
+  onEditHousePoint,
+  onForceSync,
   onExitPreview,
 }) => {
   const assignedTerritories = useMemo(() => {
@@ -137,6 +164,18 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [sortByDistance, setSortByDistance] = useState<boolean>(false);
+  const [movingPointId, setMovingPointId] = useState<string | null>(null);
+  const [movingCoords, setMovingCoords] = useState<LatLngTuple | null>(null);
+  const [editingPointDraft, setEditingPointDraft] = useState<{
+    id: string;
+    label: string;
+    notes: string;
+    blockId?: string;
+    blockCode?: string;
+  } | null>(null);
+  const [isChangingEditBlock, setIsChangingEditBlock] =
+    useState<boolean>(false);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -296,12 +335,16 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     mapRef.current.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
   }, [activeTerritory?.id]);
 
-  // PRIORIDAD #1: Tocar cualquier parte del mapa abre inmediatamente el registro de "No en casa"
+  // PRIORIDAD #1: Tocar cualquier parte del mapa abre inmediatamente el registro de "No en casa" (o mueve pin activo)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
     const onClick = (e: L.LeafletMouseEvent) => {
+      if (movingPointId) {
+        setMovingCoords([e.latlng.lat, e.latlng.lng]);
+        return;
+      }
       openDraftAtCoordinates([e.latlng.lat, e.latlng.lng]);
     };
 
@@ -309,7 +352,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     return () => {
       map.off('click', onClick);
     };
-  }, [activeTerritory, blocks, territoryPoints]);
+  }, [activeTerritory, blocks, territoryPoints, movingPointId]);
 
   // Dibujar manzanas e iconos circulares pequeños (22x22px) con número único
   useEffect(() => {
@@ -341,6 +384,10 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       // Tocar dentro de una manzana coloca el "No en casa" directamente en ese punto exacto
       poly.on('click', (e: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(e);
+        if (movingPointId) {
+          setMovingCoords([e.latlng.lat, e.latlng.lng]);
+          return;
+        }
         openDraftAtCoordinates([e.latlng.lat, e.latlng.lng], b);
       });
 
@@ -371,26 +418,45 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       const displayNum = isNoVisitar
         ? '!'
         : String(pt.seqNumber ?? idx + 1);
+      const isMovingThis = pt.id === movingPointId;
+      const ringStyle = isMovingThis
+        ? 'box-shadow:0 0 0 4px #38bdf8,0 4px 12px rgba(0,0,0,0.7);transform:scale(1.2);'
+        : 'box-shadow:0 2px 6px rgba(0,0,0,0.6);';
 
       const pinIcon = L.divIcon({
         className: 'custom-house-pin',
         html: `<div title="${escapeHtmlAttr(
           `${pt.shortCode || ''} ${pt.label}`.trim()
-        )}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#ffffff;border:2px solid #ffffff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,0.6);cursor:pointer;">
+        )}" style="width:22px;height:22px;border-radius:999px;background:${bg};color:#ffffff;border:2px solid #ffffff;font-weight:900;font-size:11px;display:flex;align-items:center;justify-content:center;${ringStyle}cursor:${
+          isMovingThis ? 'grab' : 'pointer'
+        };">
           ${displayNum}
         </div>`,
         iconSize: [22, 22],
         iconAnchor: [11, 11],
       });
 
-      const m = L.marker([pt.lat, pt.lng], { icon: pinIcon }).addTo(group);
-      m.on('click', (e: L.LeafletMouseEvent) => {
-        L.DomEvent.stopPropagation(e);
-        setSelectedPointId(pt.id);
-      });
+      const coords: LatLngTuple =
+        isMovingThis && movingCoords ? movingCoords : [pt.lat, pt.lng];
+      const m = L.marker(coords, {
+        icon: pinIcon,
+        draggable: isMovingThis,
+      }).addTo(group);
+      if (isMovingThis) {
+        m.on('dragend', () => {
+          const pos = m.getLatLng();
+          setMovingCoords([pos.lat, pos.lng]);
+        });
+      } else {
+        m.on('click', (e: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(e);
+          if (movingPointId) return;
+          setSelectedPointId(pt.id);
+        });
+      }
     });
 
-  }, [activeTerritory, territoryBlocks, territoryPoints]);
+  }, [activeTerritory, territoryBlocks, territoryPoints, movingPointId, movingCoords]);
 
   // Marcador azul GPS en vivo con haz de dirección (sin redibujar los polígonos)
   useEffect(() => {
@@ -447,6 +513,59 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         : getPolygonCentroid(activeTerritory.polygon);
       openDraftAtCoordinates(center);
     }
+  };
+
+  const displayedPendingNotAtHome = useMemo(() => {
+    if (!sortByDistance || !userGps) return pendingNotAtHome;
+    return [...pendingNotAtHome].sort(
+      (a, b) =>
+        getDistanceMeters(userGps, [a.lat, a.lng]) -
+        getDistanceMeters(userGps, [b.lat, b.lng])
+    );
+  }, [pendingNotAtHome, sortByDistance, userGps]);
+
+  const multiStopRouteUrl = useMemo(
+    () => getGoogleMapsMultiStopRouteUrl(userGps, pendingNotAtHome),
+    [userGps, pendingNotAtHome]
+  );
+
+  const handleSaveEditedPoint = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPointDraft || !onEditHousePoint) return;
+    onEditHousePoint(editingPointDraft.id, {
+      label: editingPointDraft.label,
+      notes: editingPointDraft.notes,
+      blockId: editingPointDraft.blockId,
+      blockCode: editingPointDraft.blockCode,
+    });
+    setSavedToast('✅ Cambios guardados en la casa');
+    setTimeout(() => setSavedToast(null), 3500);
+    setEditingPointDraft(null);
+    setIsChangingEditBlock(false);
+  };
+
+  const handleConfirmMovePoint = () => {
+    if (!movingPointId || !movingCoords || !onEditHousePoint || !activeTerritory) {
+      setMovingPointId(null);
+      setMovingCoords(null);
+      return;
+    }
+    const matched = findBlockForCoordinates(
+      blocks,
+      activeTerritory.id,
+      movingCoords
+    );
+    onEditHousePoint(movingPointId, {
+      lat: movingCoords[0],
+      lng: movingCoords[1],
+      blockId: matched?.id,
+      blockCode: matched?.code,
+    });
+    setSavedToast('✅ Posición del pin actualizada');
+    setTimeout(() => setSavedToast(null), 3500);
+    setSelectedPointId(movingPointId);
+    setMovingPointId(null);
+    setMovingCoords(null);
   };
 
   const handleSaveNotAtHome = (e: React.FormEvent) => {
@@ -524,7 +643,14 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <SyncStatusPill compact onForceSync={onForceSync} />
+
+          <OfflineDownloadButton
+            territories={[activeTerritory]}
+            variant="compact"
+          />
+
           <button
             type="button"
             onClick={() => setIsHelpOpen(true)}
@@ -598,13 +724,37 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       <div className="relative w-full h-[68vh] sm:h-[72vh] bg-slate-900">
         {/* Cinta superior flotante indicando que tocar el mapa anota directamente */}
         <div className="absolute top-2.5 left-12 right-3 z-[1000] pointer-events-none flex justify-between items-center">
-          <div className="bg-slate-900/85 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-slate-700 flex items-center gap-1.5">
-            <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>
-              Toque directamente sobre la casa en el mapa para anotar "No en
-              casa"
-            </span>
-          </div>
+          {movingPointId ? (
+            <div className="pointer-events-auto bg-amber-500 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-black shadow-lg border-2 border-white flex items-center gap-2 flex-wrap">
+              <Move className="w-3.5 h-3.5 shrink-0" />
+              <span>Arrastra el pin o toca el mapa para moverlo</span>
+              <button
+                type="button"
+                onClick={handleConfirmMovePoint}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-extrabold text-[11px] cursor-pointer"
+              >
+                Guardar posición
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMovingPointId(null);
+                  setMovingCoords(null);
+                }}
+                className="px-2 py-1 rounded-lg bg-white/80 text-slate-900 font-bold text-[11px] cursor-pointer"
+              >
+                Cancelar
+              </button>
+            </div>
+          ) : (
+            <div className="bg-slate-900/85 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-slate-700 flex items-center gap-1.5">
+              <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                Toque directamente sobre la casa en el mapa para anotar "No en
+                casa"
+              </span>
+            </div>
+          )}
         </div>
 
         <div ref={mapContainerRef} className="w-full h-full z-0" />
@@ -664,36 +814,87 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
             </div>
 
             {selectedPoint.category !== 'no_visitar' && (
-              <div className="grid grid-cols-2 gap-2">
-                <a
-                  href={getGoogleMapsNavigationUrl(
-                    selectedPoint.lat,
-                    selectedPoint.lng
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="py-2 px-3 bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1"
-                >
-                  <Navigation className="w-3.5 h-3.5" />
-                  Cómo llegar
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+              <>
+                {selectedPoint.attempts.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {selectedPoint.attempts.slice(-4).map((att, idx) => (
+                      <span
+                        key={`${att.date}-${idx}`}
+                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200"
+                      >
+                        {att.date.slice(5).replace('-', '/')}
+                        {att.timeOfDay ? ` · ${att.timeOfDay}` : ''}
+                        {att.time ? ` (${att.time})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
-                <button
-                  onClick={() => {
-                    onMarkHouseVisited(selectedPoint.id, 'atendido');
-                    setSelectedPointId(null);
-                    setSavedToast(
-                      `✅ Casa ${selectedPoint.shortCode || ''} marcada como atendida`
-                    );
-                    setTimeout(() => setSavedToast(null), 3500);
-                  }}
-                  className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  ¡Ya atendieron!
-                </button>
-              </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <a
+                    href={getGoogleMapsNavigationUrl(
+                      selectedPoint.lat,
+                      selectedPoint.lng
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="py-2 px-3 bg-blue-700 hover:bg-blue-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    Cómo llegar
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+
+                  <button
+                    onClick={() => {
+                      onMarkHouseVisited(selectedPoint.id, 'atendido');
+                      setSelectedPointId(null);
+                      setSavedToast(
+                        `✅ Casa ${selectedPoint.shortCode || ''} marcada como atendida`
+                      );
+                      setTimeout(() => setSavedToast(null), 3500);
+                    }}
+                    className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    ¡Ya atendieron!
+                  </button>
+                </div>
+
+                {onEditHousePoint && (
+                  <div className="flex items-center justify-end gap-3 pt-1 border-t border-slate-100 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsChangingEditBlock(false);
+                        setEditingPointDraft({
+                          id: selectedPoint.id,
+                          label: selectedPoint.label,
+                          notes: selectedPoint.notes || '',
+                          blockId: selectedPoint.blockId,
+                          blockCode: selectedPoint.blockCode,
+                        });
+                      }}
+                      className="text-blue-700 hover:underline inline-flex items-center gap-1 font-bold cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      Editar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMovingPointId(selectedPoint.id);
+                        setMovingCoords([selectedPoint.lat, selectedPoint.lng]);
+                        setSelectedPointId(null);
+                      }}
+                      className="text-amber-700 hover:underline inline-flex items-center gap-1 font-bold cursor-pointer"
+                    >
+                      <Move className="w-3.5 h-3.5" />
+                      Mover pin
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -701,12 +902,46 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
       {/* 2. LISTA COMPACTA DE "NO EN CASA" PENDIENTES CON SU IDENTIFICADOR ÚNICO (1A-1, 1A-2...) */}
       <div className="max-w-3xl w-full mx-auto p-3.5 space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
             <Home className="w-4 h-4 text-amber-600" />
             Casas "No en casa" en {activeTerritory?.name} (
             {pendingNotAtHome.length})
           </h2>
+
+          {pendingNotAtHome.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !sortByDistance;
+                  if (next && !userGps) {
+                    startGpsTracking();
+                  }
+                  setSortByDistance(next);
+                }}
+                className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border inline-flex items-center gap-1 cursor-pointer transition ${
+                  sortByDistance
+                    ? 'bg-blue-700 text-white border-blue-800'
+                    : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                }`}
+              >
+                <Crosshair className="w-3 h-3" />
+                <span>Más cercanas</span>
+              </button>
+              {multiStopRouteUrl && (
+                <a
+                  href={multiStopRouteUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1"
+                >
+                  <Route className="w-3 h-3" />
+                  <span>Ruta a pie</span>
+                </a>
+              )}
+            </div>
+          )}
         </div>
 
         {pendingNotAtHome.length === 0 ? (
@@ -716,12 +951,18 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {pendingNotAtHome.map((pt, idx) => {
+            {displayedPendingNotAtHome.map((pt, idx) => {
               const code =
                 pt.shortCode ||
                 `${pt.blockCode || `T${activeTerritory?.number ?? 1}`}-${
                   pt.seqNumber ?? idx + 1
                 }`;
+              const distanceLabel = userGps
+                ? formatDistanceLabel(
+                    getDistanceMeters(userGps, [pt.lat, pt.lng])
+                  )
+                : '';
+              const lastAttempt = pt.attempts?.[pt.attempts.length - 1];
               return (
                 <div
                   key={pt.id}
@@ -735,9 +976,26 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                     <span className="shrink-0 px-2 py-1 rounded-lg bg-amber-500 text-white font-black text-xs">
                       {code}
                     </span>
-                    <span className="text-xs font-bold text-slate-900 truncate">
-                      {pt.label}
-                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 truncate">
+                        {pt.label}
+                      </div>
+                      {(distanceLabel || lastAttempt?.timeOfDay) && (
+                        <div className="flex items-center gap-1 text-[10px] font-bold text-slate-500">
+                          {distanceLabel && (
+                            <span className="text-blue-700">
+                              {distanceLabel}
+                            </span>
+                          )}
+                          {distanceLabel && lastAttempt?.timeOfDay && (
+                            <span>·</span>
+                          )}
+                          {lastAttempt?.timeOfDay && (
+                            <span>Últ: {lastAttempt.timeOfDay}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
@@ -878,6 +1136,139 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                 className="w-2/3 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-sm shadow-md cursor-pointer"
               >
                 Guardar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL PARA EDITAR UN "NO EN CASA" EXISTENTE */}
+      {editingPointDraft && (
+        <div className="fixed inset-0 z-[2000] bg-slate-900/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <form
+            onSubmit={handleSaveEditedPoint}
+            className="bg-white rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 shadow-2xl border-t-4 border-blue-700"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <span className="text-[11px] font-extrabold uppercase text-blue-800 block">
+                  Editar Casa "No en Casa"
+                </span>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <h2 className="text-lg font-black text-slate-900 leading-tight">
+                    {editingPointDraft.blockCode
+                      ? `Manzana ${editingPointDraft.blockCode}`
+                      : activeTerritory?.name}
+                  </h2>
+                  {territoryBlocks.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setIsChangingEditBlock(!isChangingEditBlock)
+                      }
+                      className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-blue-700 font-extrabold text-xs cursor-pointer border border-slate-300 transition"
+                    >
+                      {isChangingEditBlock ? 'Cerrar' : 'Cambiar'}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPointDraft(null);
+                  setIsChangingEditBlock(false);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-6 h-6" />
+              </button>
+            </div>
+
+            {isChangingEditBlock && territoryBlocks.length > 0 && (
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5">
+                <label className="block text-xs font-extrabold uppercase text-slate-600">
+                  Seleccionar Manzana:
+                </label>
+                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                  {territoryBlocks.map((b) => (
+                    <button
+                      type="button"
+                      key={b.id}
+                      onClick={() => {
+                        setEditingPointDraft({
+                          ...editingPointDraft,
+                          blockId: b.id,
+                          blockCode: b.code,
+                        });
+                        setIsChangingEditBlock(false);
+                      }}
+                      className={`px-3 py-1 rounded-lg font-extrabold text-xs border cursor-pointer ${
+                        editingPointDraft.blockCode === b.code
+                          ? 'bg-blue-700 text-white border-blue-800 shadow-xs'
+                          : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {b.code}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-extrabold uppercase text-slate-700 mb-1">
+                Descripción de la casa:
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={editingPointDraft.label}
+                onChange={(e) =>
+                  setEditingPointDraft({
+                    ...editingPointDraft,
+                    label: e.target.value,
+                  })
+                }
+                className="w-full px-3.5 py-3 rounded-xl border-2 border-slate-300 focus:border-blue-600 focus:outline-none font-bold text-base"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-extrabold uppercase text-slate-700 mb-1">
+                Nota breve (opcional):
+              </label>
+              <input
+                type="text"
+                value={editingPointDraft.notes}
+                onChange={(e) =>
+                  setEditingPointDraft({
+                    ...editingPointDraft,
+                    notes: e.target.value,
+                  })
+                }
+                placeholder="Nota breve (sin datos personales)..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPointDraft(null);
+                  setIsChangingEditBlock(false);
+                }}
+                className="w-1/3 py-3 rounded-xl border-2 border-slate-300 font-bold text-slate-700 text-sm cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="w-2/3 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-black text-sm shadow-md cursor-pointer"
+              >
+                Guardar Cambios
               </button>
             </div>
           </form>

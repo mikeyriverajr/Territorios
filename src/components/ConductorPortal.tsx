@@ -35,6 +35,7 @@ import {
   isSlotAssignedTo,
   isTerritoryAssignedTo,
 } from '../services/storageAndSync';
+import { OfflineDownloadButton } from './OfflineDownloadButton';
 
 interface ConductorPortalProps {
   conductor: ConductorUser;
@@ -552,6 +553,13 @@ export const ConductorPortal: React.FC<ConductorPortalProps> = ({
                         </button>
                       </div>
                     </div>
+                  )}
+
+                  {item.itemTerritories.length > 0 && (
+                    <OfflineDownloadButton
+                      territories={item.itemTerritories}
+                      variant="card"
+                    />
                   )}
 
                   {/* BOTÓN PRINCIPAL */}

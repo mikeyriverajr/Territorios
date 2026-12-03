@@ -9,9 +9,10 @@ export type BlockStatus = 'pendiente' | 'en_progreso' | 'completada';
 export interface ConductorUser {
   id: string;
   name: string;           // Ej. "Hno. Carlos Gómez"
-  pin: string;            // PIN corto de 4 dígitos (ej. "1111")
+  pin: string;            // PIN corto de 4 dígitos o hash salteado
   phone?: string;
   isAdmin?: boolean;      // Si tiene privilegios de Siervo de Territorios / Admin
+  updatedAt?: string;
 }
 
 export interface Block {
@@ -26,6 +27,7 @@ export interface Block {
   completedAt?: string;
   lastCompletedAt?: string;
   lastConductor?: string;
+  updatedAt?: string;
 }
 
 export type HousePointCategory =
@@ -41,6 +43,8 @@ export type HousePointStatus =
 
 export interface HouseAttempt {
   date: string;
+  time?: string;
+  timeOfDay?: 'mañana' | 'tarde' | 'noche';
   note?: string;
   recordedBy?: string;
   outcome: 'no_en_casa' | 'atendido';
@@ -88,6 +92,7 @@ export interface Territory {
   assignedToName?: string;  // Nombre del primer usuario asignado (compatibilidad)
   assignedAt?: string;      // Fecha de asignación del primer usuario
   assignmentNotes?: string; // Notas opcionales de la asignación
+  updatedAt?: string;
 }
 
 export interface ScheduleSlot {
@@ -104,6 +109,7 @@ export interface ScheduleSlot {
   meetingPointUrl: string;  // Link de Google Maps del punto de encuentro (o '' si no se asigna)
   territoryIds: string[]; // Territorios asignados para esta salida (puede estar vacío)
   notes?: string;
+  updatedAt?: string;
 }
 
 export type PushTemplateType =
@@ -131,6 +137,7 @@ export interface PushNotificationItem {
   body: string;
   createdAt: string;
   readByConductor: boolean;
+  updatedAt?: string;
 }
 
 export interface S13Record {
@@ -143,6 +150,7 @@ export interface S13Record {
   totalBlocks: number;
   totalNotAtHomeResolved: number;
   notes?: string;
+  updatedAt?: string;
 }
 
 export interface OfflineSyncItem {
@@ -156,6 +164,7 @@ export interface MeetingLocation {
   id: string;
   name: string;
   url?: string;
+  updatedAt?: string;
 }
 
 export interface AppDatabase {
@@ -172,5 +181,6 @@ export interface AppDatabase {
   pushNotifications: PushNotificationItem[];
   s13History: S13Record[];
   offlineQueue: OfflineSyncItem[];
+  deletedIds?: Record<string, string>;
   lastUpdated: string;
 }

@@ -2,6 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Edit3,
+  Eye,
+  EyeOff,
+  Flame,
+  KeyRound,
+  Lock,
   Save,
   Share2,
   Bell,
@@ -53,6 +58,7 @@ import {
   parseTerritoriesKml,
 } from '../services/kmlImporter';
 import {
+  buildOverdueReminderWhatsAppMessage,
   buildWeeklyScheduleWhatsAppMessage,
   copyTextToClipboard,
   formatScheduleSlotMessage,
@@ -76,6 +82,7 @@ import {
   pushDatabaseToSupabase,
   sanitizeDatabase,
   saveCloudConfig,
+  SECURE_SUPABASE_SQL,
 } from '../services/storageAndSync';
 import {
   downloadS13Pdf,
@@ -85,6 +92,11 @@ import {
 import { MapEditorFocusRequest, MapEditorView } from './MapEditorView';
 import { HelpCenterModal } from './HelpCenterModal';
 import { compareBlockCodes } from '../services/mapGeometry';
+import { isHashedPin } from '../services/pinSecurity';
+import {
+  getCongregationCoverageSummary,
+  getSuggestedPriorityTerritories,
+} from '../services/territoryAnalytics';
 
 /** Mueve la fecha a la próxima ocurrencia (desde la fecha actual) del día de semana elegido */
 function shiftDateToDayOfWeek(iso: string, targetDay: string): string {
@@ -109,6 +121,7 @@ interface AdminDashboardProps {
     hasFile2Data?: boolean
   ) => void;
   onAddConductor: (name: string, pin: string, isAdmin?: boolean) => void;
+  onResetConductorPin?: (conductorId: string, newPin: string) => void;
   onToggleConductorAdmin: (conductorId: string) => void;
   onDeleteConductor: (conductorId: string) => void;
   onAddScheduleSlot: (
@@ -154,6 +167,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenGeneralMap,
   onImportMapsData,
   onAddConductor,
+  onResetConductorPin,
   onToggleConductorAdmin,
   onDeleteConductor,
   onAddScheduleSlot,
@@ -184,7 +198,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Estados para Conductores
   const [newConductorName, setNewConductorName] = useState<string>('');
   const [newConductorPin, setNewConductorPin] = useState<string>('');
+  const [showNewConductorPin, setShowNewConductorPin] = useState<boolean>(false);
   const [newConductorIsAdmin, setNewConductorIsAdmin] = useState<boolean>(false);
+  const [editingPinConductorId, setEditingPinConductorId] = useState<
+    string | null
+  >(null);
+  const [resetPinValue, setResetPinValue] = useState<string>('');
+  const [showSecureRpcSql, setShowSecureRpcSql] = useState<boolean>(false);
+  const [copiedSecureSql, setCopiedSecureSql] = useState<boolean>(false);
+  const [showStalledAlerts, setShowStalledAlerts] = useState<boolean>(false);
 
   // Estados para Programa Semanal (asignación por fecha + día + múltiples encargados)
   const todayIso = getLocalTodayIso();
@@ -259,7 +281,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     'territories' | 's13'
   >('territories');
   const [territoryStatusFilter, setTerritoryStatusFilter] = useState<
-    'all' | 'unassigned' | 'assigned' | 'en_curso' | 'completado' | 'rural_mixto'
+    | 'all'
+    | 'unassigned'
+    | 'assigned'
+    | 'en_curso'
+    | 'completado'
+    | 'rural_mixto'
+    | 'overdue'
+    | 'stalled'
   >('all');
   const [territoryViewMode, setTerritoryViewMode] = useState<'list' | 'cards'>(
     'list'
@@ -614,6 +643,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return list;
   }, [db.territories, db.blocks, db.s13History, territorySortBy]);
 
+  const coverageSummary = useMemo(
+    () => getCongregationCoverageSummary(db),
+    [db]
+  );
+
+  const suggestedTerritories = useMemo(
+    () => getSuggestedPriorityTerritories(db, selectedTerritoryIds, 5),
+    [db, selectedTerritoryIds]
+  );
+
+  const handleSelectTerritoryForSlot = (id: string) => {
+    if (!id || selectedTerritoryIds.includes(id)) return;
+    const terr = db.territories.find((t) => t.id === id);
+    if (terr && selectedConductorIds.length > 0) {
+      const conflicts = getConflictingAssigneeNames(
+        terr,
+        selectedConductorIds
+      );
+      if (conflicts.length > 0 && !territoryAssignmentModes[terr.id]) {
+        const newNames = selectedConductorIds
+          .map((cid) => db.conductors.find((c) => c.id === cid)?.name)
+          .filter((n): n is string => Boolean(n));
+        setAssignmentConflictModal({
+          territory: terr,
+          existingNames: conflicts,
+          newConductorNames: newNames,
+          source: 'select',
+        });
+        return;
+      }
+    }
+    setSelectedTerritoryIds([...selectedTerritoryIds, id]);
+  };
+
   const territoryFilterCounts = useMemo(() => {
     const list = db.territories;
     return {
@@ -625,8 +688,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       completado: list.filter((t) => t.status === 'completado').length,
       rural_mixto: list.filter((t) => t.type === 'rural' || t.type === 'mixto')
         .length,
+      overdue: coverageSummary.overdueCount,
+      stalled: coverageSummary.stalledCount,
     };
-  }, [db.territories]);
+  }, [db.territories, coverageSummary]);
 
   const filteredTerritoriesForTab = useMemo(() => {
     const normalizeText = (val: string) =>
@@ -640,6 +705,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     return sortedTerritoriesForTab.filter((t) => {
       const assignees = getTerritoryAssignees(t);
+      const health = coverageSummary.healthByTerritoryId[t.id];
       if (territoryStatusFilter === 'unassigned' && assignees.length > 0)
         return false;
       if (territoryStatusFilter === 'assigned' && assignees.length === 0)
@@ -652,6 +718,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         territoryStatusFilter === 'rural_mixto' &&
         t.type !== 'rural' &&
         t.type !== 'mixto'
+      ) {
+        return false;
+      }
+      if (
+        territoryStatusFilter === 'overdue' &&
+        health?.category !== 'atrasado' &&
+        health?.category !== 'nunca_trabajado'
+      ) {
+        return false;
+      }
+      if (
+        territoryStatusFilter === 'stalled' &&
+        health?.category !== 'asignacion_estancada'
       ) {
         return false;
       }
@@ -1551,27 +1630,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onChange={(e) => {
                       const id = e.target.value;
                       setTerritoryToAdd('');
-                      if (!id || selectedTerritoryIds.includes(id)) return;
-                      const terr = db.territories.find((t) => t.id === id);
-                      if (terr && selectedConductorIds.length > 0) {
-                        const conflicts = getConflictingAssigneeNames(
-                          terr,
-                          selectedConductorIds
-                        );
-                        if (conflicts.length > 0 && !territoryAssignmentModes[terr.id]) {
-                          const newNames = selectedConductorIds
-                            .map((cid) => db.conductors.find((c) => c.id === cid)?.name)
-                            .filter((n): n is string => Boolean(n));
-                          setAssignmentConflictModal({
-                            territory: terr,
-                            existingNames: conflicts,
-                            newConductorNames: newNames,
-                            source: 'select',
-                          });
-                          return;
-                        }
-                      }
-                      setSelectedTerritoryIds([...selectedTerritoryIds, id]);
+                      handleSelectTerritoryForSlot(id);
                     }}
                     className="w-full min-w-0 h-[42px] px-3 rounded-xl border border-slate-300 font-bold text-sm bg-white"
                   >
@@ -1595,6 +1654,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       })}
                   </select>
                 </div>
+                {suggestedTerritories.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-extrabold text-slate-600 inline-flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-amber-600" />
+                      Sugeridos por prioridad:
+                    </span>
+                    {suggestedTerritories.map(({ territory, health }) => (
+                      <button
+                        key={territory.id}
+                        type="button"
+                        onClick={() =>
+                          handleSelectTerritoryForSlot(territory.id)
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition"
+                        title={`Agregar ${territory.name} (${health.reason})`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: health.colorHex }}
+                        />
+                        <span>+ {territory.name}</span>
+                        <span className="text-amber-800 font-bold">
+                          · {health.reason}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {selectedTerritoryIds.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     {selectedTerritoryIds.map((id) => {
@@ -1906,15 +1993,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 required
               />
               <div className="flex gap-2">
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={newConductorPin}
-                  onChange={(e) => setNewConductorPin(e.target.value)}
-                  placeholder="PIN 4 dígitos (Ej. 5555)"
-                  className="flex-1 w-full min-w-0 px-3 py-2 rounded-xl border border-slate-300 text-sm font-bold"
-                  required
-                />
+                <div className="relative flex-1 min-w-0">
+                  <input
+                    type={showNewConductorPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={newConductorPin}
+                    onChange={(e) => setNewConductorPin(e.target.value)}
+                    placeholder="PIN 4-8 dígitos"
+                    className="w-full min-w-0 pl-3 pr-9 py-2 rounded-xl border border-slate-300 text-sm font-bold"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewConductorPin((v) => !v)}
+                    className="p-1.5 text-slate-400 hover:text-slate-700 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                    title={showNewConductorPin ? 'Ocultar PIN' : 'Mostrar PIN'}
+                  >
+                    {showNewConductorPin ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
                 <button
                   type="submit"
                   className="shrink-0 px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white font-black text-xs rounded-xl cursor-pointer"
@@ -1938,69 +2040,139 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 const adminCount = db.conductors.filter((x) => x.isAdmin).length;
                 return db.conductors.map((c) => {
                   const isOnlyAdmin = Boolean(c.isAdmin) && adminCount <= 1;
+                  const pinIsHashed = isHashedPin(c.pin);
+                  const isEditingPin = editingPinConductorId === c.id;
                   return (
                     <div
                       key={c.id}
-                      className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm ${
+                      className={`p-3 rounded-xl border space-y-2 text-xs sm:text-sm ${
                         c.isAdmin
                           ? 'bg-amber-50/70 border-amber-300'
                           : 'bg-slate-50 border-slate-200'
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="font-extrabold text-slate-900 flex items-center gap-1.5 flex-wrap">
-                          <span className="break-words">{c.name}</span>
-                          {c.isAdmin && (
-                            <span className="px-1.5 py-0.5 rounded-md bg-amber-200 text-amber-950 text-[10px] font-black uppercase">
-                              🛡️ Admin
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-extrabold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                            <span className="break-words">{c.name}</span>
+                            {c.isAdmin && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-amber-200 text-amber-950 text-[10px] font-black uppercase">
+                                🛡️ Admin
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
+                            <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>
+                              {pinIsHashed
+                                ? 'PIN cifrado 🔒'
+                                : 'PIN heredado (se cifrará al ingresar)'}
                             </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0 flex-wrap">
+                          {onResetConductorPin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingPin) {
+                                  setEditingPinConductorId(null);
+                                  setResetPinValue('');
+                                } else {
+                                  setEditingPinConductorId(c.id);
+                                  setResetPinValue('');
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              title="Restablecer PIN de acceso"
+                            >
+                              <KeyRound className="w-3 h-3" />
+                              <span>Cambiar PIN</span>
+                            </button>
                           )}
-                        </div>
-                        <div className="text-xs text-slate-500">
-                          PIN de acceso:{' '}
-                          <strong className="font-mono">{c.pin}</strong>
+                          <button
+                            type="button"
+                            onClick={() => onToggleConductorAdmin(c.id)}
+                            disabled={isOnlyAdmin}
+                            title={
+                              isOnlyAdmin
+                                ? 'Debe quedar al menos un Administrador'
+                                : c.isAdmin
+                                ? 'Quitar permisos de Administrador'
+                                : 'Dar permisos de Administrador'
+                            }
+                            className={`px-2 py-1 rounded-lg border text-[11px] font-bold transition ${
+                              isOnlyAdmin
+                                ? 'border-slate-200 text-slate-400 bg-slate-100 cursor-not-allowed'
+                                : c.isAdmin
+                                ? 'border-amber-300 bg-white hover:bg-amber-100 text-amber-900 cursor-pointer'
+                                : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer'
+                            }`}
+                          >
+                            {c.isAdmin ? 'Quitar Admin' : 'Hacer Admin'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteConductor(c.id)}
+                            disabled={isOnlyAdmin}
+                            className={`p-1.5 rounded-lg ${
+                              isOnlyAdmin
+                                ? 'text-slate-300 cursor-not-allowed'
+                                : 'text-red-600 hover:bg-red-50 cursor-pointer'
+                            }`}
+                            title={
+                              isOnlyAdmin
+                                ? 'No puede eliminar al único Administrador'
+                                : 'Eliminar conductor'
+                            }
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onToggleConductorAdmin(c.id)}
-                          disabled={isOnlyAdmin}
-                          title={
-                            isOnlyAdmin
-                              ? 'Debe quedar al menos un Administrador'
-                              : c.isAdmin
-                              ? 'Quitar permisos de Administrador'
-                              : 'Dar permisos de Administrador'
-                          }
-                          className={`px-2 py-1 rounded-lg border text-[11px] font-bold transition ${
-                            isOnlyAdmin
-                              ? 'border-slate-200 text-slate-400 bg-slate-100 cursor-not-allowed'
-                              : c.isAdmin
-                              ? 'border-amber-300 bg-white hover:bg-amber-100 text-amber-900 cursor-pointer'
-                              : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer'
-                          }`}
+
+                      {isEditingPin && onResetConductorPin && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const clean = resetPinValue.trim();
+                            if (clean.length < 4) return;
+                            onResetConductorPin(c.id, clean);
+                            setEditingPinConductorId(null);
+                            setResetPinValue('');
+                          }}
+                          className="flex items-center gap-1.5 pt-1 border-t border-slate-200"
                         >
-                          {c.isAdmin ? 'Quitar Admin' : 'Hacer Admin'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteConductor(c.id)}
-                          disabled={isOnlyAdmin}
-                          className={`p-1.5 rounded-lg ${
-                            isOnlyAdmin
-                              ? 'text-slate-300 cursor-not-allowed'
-                              : 'text-red-600 hover:bg-red-50 cursor-pointer'
-                          }`}
-                          title={
-                            isOnlyAdmin
-                              ? 'No puede eliminar al único Administrador'
-                              : 'Eliminar conductor'
-                          }
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            minLength={4}
+                            maxLength={8}
+                            autoFocus
+                            value={resetPinValue}
+                            onChange={(e) => setResetPinValue(e.target.value)}
+                            placeholder="Nuevo PIN (4-8 dígitos)"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold"
+                            required
+                          />
+                          <button
+                            type="submit"
+                            className="px-2.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-black cursor-pointer shrink-0"
+                          >
+                            Guardar PIN
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPinConductorId(null);
+                              setResetPinValue('');
+                            }}
+                            className="px-2 py-1.5 rounded-lg bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer shrink-0"
+                          >
+                            Cancelar
+                          </button>
+                        </form>
+                      )}
                     </div>
                   );
                 });
@@ -2243,6 +2415,169 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {territoriesSubTab === 'territories' && (
             <div className="bg-white rounded-2xl border-2 border-slate-200 p-4 sm:p-6 space-y-4">
+              {/* Tarjetas de Salud de Cobertura */}
+              {db.territories.length > 0 && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-1.5">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-900">
+                        Cobertura {coverageSummary.serviceYear}
+                      </div>
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="text-xl font-black text-emerald-950">
+                          {coverageSummary.coveredThisServiceYear}/
+                          {coverageSummary.totalTerritories}
+                        </span>
+                        <span className="text-xs font-black text-emerald-700">
+                          {coverageSummary.coveredPct}%
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 bg-emerald-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-600"
+                          style={{ width: `${coverageSummary.coveredPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-1">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-blue-900">
+                        Rotación promedio
+                      </div>
+                      <div className="text-xl font-black text-blue-950">
+                        {coverageSummary.avgTurnaroundDays !== null
+                          ? `${coverageSummary.avgTurnaroundDays} días`
+                          : 'Sin datos S-13'}
+                      </div>
+                      <div className="text-[11px] font-semibold text-blue-700">
+                        Tiempo medio por ciclo
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTerritoryStatusFilter(
+                          territoryStatusFilter === 'overdue'
+                            ? 'all'
+                            : 'overdue'
+                        )
+                      }
+                      className={`text-left rounded-2xl border p-3.5 space-y-1 cursor-pointer transition ${
+                        territoryStatusFilter === 'overdue'
+                          ? 'border-red-500 bg-red-100 ring-2 ring-red-400'
+                          : 'border-red-200 bg-red-50/70 hover:bg-red-100/70'
+                      }`}
+                    >
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-red-900 flex items-center gap-1">
+                        <Flame className="w-3.5 h-3.5 text-red-600" />
+                        Atrasados / Sin trabajar
+                      </div>
+                      <div className="text-xl font-black text-red-950">
+                        {coverageSummary.overdueCount}
+                      </div>
+                      <div className="text-[11px] font-semibold text-red-700">
+                        +6 meses o nunca trabajados
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTerritoryStatusFilter(
+                          territoryStatusFilter === 'stalled'
+                            ? 'all'
+                            : 'stalled'
+                        )
+                      }
+                      className={`text-left rounded-2xl border p-3.5 space-y-1 cursor-pointer transition ${
+                        territoryStatusFilter === 'stalled'
+                          ? 'border-violet-500 bg-violet-100 ring-2 ring-violet-400'
+                          : 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
+                      }`}
+                    >
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-violet-900 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5 text-violet-600" />
+                        Estancados (+4 meses)
+                      </div>
+                      <div className="text-xl font-black text-violet-950">
+                        {coverageSummary.stalledCount}
+                      </div>
+                      <div className="text-[11px] font-semibold text-violet-700">
+                        Asignados hace ≥ 120 días
+                      </div>
+                    </button>
+                  </div>
+
+                  {coverageSummary.stalledTerritories.length > 0 && (
+                    <div className="rounded-2xl border-2 border-violet-300 bg-violet-50/80 p-3.5 space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowStalledAlerts((v) => !v)}
+                        className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                      >
+                        <span className="text-xs sm:text-sm font-black text-violet-950 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 text-violet-700 shrink-0" />
+                          Alertas de seguimiento: {coverageSummary.stalledTerritories.length}{' '}
+                          territorio(s) asignado(s) hace más de 4 meses
+                        </span>
+                        <span className="text-xs font-extrabold text-violet-800 inline-flex items-center gap-1">
+                          {showStalledAlerts ? 'Ocultar' : 'Ver lista'}
+                          {showStalledAlerts ? (
+                            <ChevronUp className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </span>
+                      </button>
+
+                      {showStalledAlerts && (
+                        <div className="space-y-1.5 pt-1 border-t border-violet-200">
+                          {coverageSummary.stalledTerritories.map(
+                            ({ territory, health }) => {
+                              const firstCondName =
+                                getTerritoryAssignees(territory)[0]?.name || '';
+                              return (
+                                <div
+                                  key={territory.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-violet-200 text-xs"
+                                >
+                                  <div>
+                                    <span className="font-black text-slate-900">
+                                      {territory.name}
+                                    </span>{' '}
+                                    <span className="text-slate-600">
+                                      — {firstCondName || 'Sin nombre'} (
+                                      {health.daysAssigned} días)
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openWhatsAppShare(
+                                        buildOverdueReminderWhatsAppMessage(
+                                          territory.name,
+                                          firstCondName,
+                                          health.daysAssigned || 120
+                                        )
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Share2 className="w-3 h-3" />
+                                    Recordar por WhatsApp
+                                  </button>
+                                </div>
+                              );
+                            }
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Encabezado, buscador, ordenamiento y vista */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -2373,6 +2708,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       key: 'rural_mixto',
                       label: `Rurales / Mixtos (${territoryFilterCounts.rural_mixto})`,
                     },
+                    {
+                      key: 'overdue',
+                      label: `Atrasados (${territoryFilterCounts.overdue})`,
+                    },
+                    {
+                      key: 'stalled',
+                      label: `Estancados (${territoryFilterCounts.stalled})`,
+                    },
                   ] as const
                 ).map((chip) => (
                   <button
@@ -2437,6 +2780,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const currentNoteDraft =
                         assignmentNotesDraft[t.id] ?? t.assignmentNotes ?? '';
                       const assignees = getTerritoryAssignees(t);
+                      const health = coverageSummary.healthByTerritoryId[t.id];
                       const isExpanded =
                         territoryViewMode === 'cards' ||
                         Boolean(expandedTerritoryIds[t.id]);
@@ -2762,6 +3106,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         ? 'Completado — Listo para reiniciar'
                                         : 'En curso'}
                                     </span>
+                                    {health && (
+                                      <span
+                                        className="text-[10px] font-extrabold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 bg-white"
+                                        style={{
+                                          borderColor: health.colorHex,
+                                          color: health.colorHex,
+                                        }}
+                                        title={health.label}
+                                      >
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full"
+                                          style={{
+                                            backgroundColor: health.colorHex,
+                                          }}
+                                        />
+                                        {health.reason}
+                                      </span>
+                                    )}
                                   </div>
 
                                   <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
@@ -2887,17 +3249,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="font-black text-base text-slate-900">
                               {t.name}
                             </span>
-                            <span
-                              className={`text-xs font-extrabold px-2.5 py-0.5 rounded uppercase ${
-                                t.status === 'completado'
-                                  ? 'bg-emerald-100 text-emerald-900'
-                                  : 'bg-blue-100 text-blue-900'
-                              }`}
-                            >
-                              {t.status === 'completado'
-                                ? 'Completado'
-                                : 'En curso'}
-                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {health && (
+                                <span
+                                  className="text-[10px] font-extrabold px-2 py-0.5 rounded-full border bg-white"
+                                  style={{
+                                    borderColor: health.colorHex,
+                                    color: health.colorHex,
+                                  }}
+                                >
+                                  {health.reason}
+                                </span>
+                              )}
+                              <span
+                                className={`text-xs font-extrabold px-2.5 py-0.5 rounded uppercase ${
+                                  t.status === 'completado'
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-blue-100 text-blue-900'
+                                }`}
+                              >
+                                {t.status === 'completado'
+                                  ? 'Completado'
+                                  : 'En curso'}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="text-xs text-slate-700 space-y-1">
@@ -3281,6 +3656,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {cloudSyncStatusMsg}
                 </div>
               )}
+
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSecureRpcSql((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-left text-xs font-extrabold text-indigo-900 hover:text-indigo-700 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-indigo-700" />
+                    Seguridad Avanzada en Supabase (RPC para Publicadores)
+                  </span>
+                  {showSecureRpcSql ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+                {showSecureRpcSql && (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-slate-600">
+                      Instala estas funciones en el SQL Editor de Supabase para que los enlaces de publicadores (<code>?grupo=</code> / <code>?territorio=</code>) reciban únicamente su territorio asignado y nunca descarguen PINs ni historial S-13.
+                    </p>
+                    <pre className="p-2.5 rounded-xl bg-slate-900 text-slate-100 text-[10px] font-mono max-h-44 overflow-auto">
+                      {SECURE_SUPABASE_SQL}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await copyTextToClipboard(SECURE_SUPABASE_SQL);
+                        setCopiedSecureSql(true);
+                        setTimeout(() => setCopiedSecureSql(false), 2500);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedSecureSql ? '¡SQL copiado!' : 'Copiar SQL de RPC segura'}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 

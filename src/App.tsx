@@ -19,10 +19,15 @@ import {
   appendSyncAction,
   clearAuthSession,
   completeAndReturnTerritory,
+  DB_MERGED_EVENT,
   fetchCloudDatabase,
+  fetchPublisherScopedDatabase,
   findBlockForCoordinates,
+  flushPendingPublisherMutations,
+  forceSyncNow,
   generateHouseShortCode,
   getLocalSaveVersion,
+  getLocalTimeOfDay,
   getLocalTodayIso,
   getSlotConductors,
   getTerritoryAssignees,
@@ -31,15 +36,26 @@ import {
   isCloudNewerThanLocal,
   isTerritoryAssignedTo,
   loadDatabase,
+  loadPublisherCache,
   loadSavedAuthSession,
   markWholeTerritoryCompleted,
+  mergeDatabases,
+  pushPublisherHouseMutation,
+  recordDeletion,
   resetTerritoryForNewCycle,
   retryPendingCloudPush,
   sanitizeDatabase,
   saveAuthSession,
   saveDatabase,
+  savePublisherCache,
   syncTerritoryAssigneeFields,
 } from './services/storageAndSync';
+import {
+  createSessionVerifier,
+  hashPin,
+  isHashedPin,
+  verifyPin,
+} from './services/pinSecurity';
 import { isPointInPolygon } from './services/kmlImporter';
 import { StartupWizard } from './components/StartupWizard';
 import { LoginView } from './components/LoginView';
@@ -52,6 +68,7 @@ import { HelpCenterModal } from './components/HelpCenterModal';
 import { WeeklyScheduleModal } from './components/WeeklyScheduleModal';
 import { HelpCategoryId } from './services/helpContent';
 import { TerriMapLogo } from './components/TerriMapLogo';
+import { SyncStatusPill } from './components/SyncStatusPill';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -120,23 +137,22 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 }
 
-export const App: React.FC = () => {
-  const [db, setDb] = useState<AppDatabase>(() => loadDatabase());
+function isPublisherLinkUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return Boolean(
+    params.get('grupo') || params.get('salida') || params.get('territorio')
+  );
+}
 
-  // Estado de autenticación (Rol 1: Admin, Rol 2: Conductor, Rol 3: Publicador por link sin login)
+export const App: React.FC = () => {
   const [authRole, setAuthRole] = useState<
     'admin' | 'conductor' | 'publisher_link' | null
-  >(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (
-      params.get('grupo') ||
-      params.get('salida') ||
-      params.get('territorio')
-    ) {
-      return 'publisher_link';
-    }
-    return null;
-  });
+  >(() => (isPublisherLinkUrl() ? 'publisher_link' : null));
+
+  const [db, setDb] = useState<AppDatabase>(() =>
+    isPublisherLinkUrl() ? loadPublisherCache() : loadDatabase()
+  );
 
   const [loggedConductor, setLoggedConductor] = useState<ConductorUser | null>(
     null
@@ -163,7 +179,10 @@ export const App: React.FC = () => {
   const [isGeneralMapOpen, setIsGeneralMapOpen] = useState<boolean>(false);
 
   const [initialCloudCheckDone, setInitialCloudCheckDone] = useState<boolean>(
-    () => Boolean(loadDatabase().isConfigured)
+    () =>
+      isPublisherLinkUrl()
+        ? Boolean(loadPublisherCache().isConfigured)
+        : Boolean(loadDatabase().isConfigured)
   );
   const [isWizardOpen, setIsWizardOpen] = useState<boolean>(false);
   const [helpModalCategory, setHelpModalCategory] =
@@ -171,12 +190,29 @@ export const App: React.FC = () => {
   const [isWeeklyScheduleOpen, setIsWeeklyScheduleOpen] =
     useState<boolean>(false);
 
-  // Sincronización periódica con la nube (Supabase o /api/cloud-state)
+  // Sincronización periódica con la nube (alcance restringido para publicadores, fusión segura para admin/conductores)
   useEffect(() => {
     let active = true;
 
     const syncFromCloud = async () => {
       try {
+        if (authRole === 'publisher_link') {
+          await flushPendingPublisherMutations();
+          const scopedDb = await fetchPublisherScopedDatabase(
+            publisherSlotId,
+            publisherTerritoryId
+          );
+          if (!active || !scopedDb || !scopedDb.isConfigured) return;
+          setDb((prev) => {
+            if (!prev.isConfigured) return scopedDb;
+            if (isCloudNewerThanLocal(scopedDb.lastUpdated, prev.lastUpdated)) {
+              return mergeDatabases(prev, scopedDb);
+            }
+            return prev;
+          });
+          return;
+        }
+
         if (hasPendingCloudPush()) return;
         if (hasFailedCloudPush()) {
           const pushed = await retryPendingCloudPush();
@@ -189,15 +225,7 @@ export const App: React.FC = () => {
           return;
         }
         if (cloudDb && cloudDb.isConfigured) {
-          setDb((prev) => {
-            if (!prev.isConfigured) {
-              return cloudDb;
-            }
-            if (isCloudNewerThanLocal(cloudDb.lastUpdated, prev.lastUpdated)) {
-              return cloudDb;
-            }
-            return prev;
-          });
+          setDb(cloudDb);
         }
       } finally {
         if (active) {
@@ -206,42 +234,93 @@ export const App: React.FC = () => {
       }
     };
 
+    const handleDbMerged = (event: Event) => {
+      if (!active || authRole === 'publisher_link') return;
+      const custom = event as CustomEvent<AppDatabase>;
+      if (custom.detail) {
+        setDb(custom.detail);
+      }
+    };
+
+    window.addEventListener(DB_MERGED_EVENT, handleDbMerged);
     syncFromCloud();
     const interval = setInterval(syncFromCloud, 4000);
     return () => {
       active = false;
+      window.removeEventListener(DB_MERGED_EVENT, handleDbMerged);
       clearInterval(interval);
     };
-  }, []);
+  }, [authRole, publisherSlotId, publisherTerritoryId]);
 
-  // Restaurar sesión guardada (auto log-in) si existe y sigue siendo válida
+  // Restaurar sesión guardada (auto log-in) usando verificador seguro (con migración de sesiones heredadas)
   useEffect(() => {
     if (authRole !== null || !db.isConfigured) return;
     const saved = loadSavedAuthSession();
     if (!saved) return;
 
-    if (saved.conductorId) {
-      const matched = db.conductors.find((c) => c.id === saved.conductorId);
-      if (matched && matched.pin === saved.pin) {
-        setLoggedConductor(matched);
-        setAuthRole(
-          saved.role === 'admin' && matched.isAdmin ? 'admin' : 'conductor'
-        );
-        return;
-      }
-    } else if (
-      saved.role === 'admin' &&
-      db.adminPin &&
-      saved.pin === db.adminPin
-    ) {
-      setLoggedConductor(null);
-      setAuthRole('admin');
-      return;
-    }
+    let cancelled = false;
 
-    if (initialCloudCheckDone) {
-      clearAuthSession();
-    }
+    const restoreSession = async () => {
+      if (saved.conductorId) {
+        const matched = db.conductors.find((c) => c.id === saved.conductorId);
+        if (matched) {
+          let valid = false;
+          if (saved.verifier) {
+            const expected = await createSessionVerifier(
+              matched.id,
+              matched.pin
+            );
+            valid = saved.verifier === expected;
+          } else if (saved.pin) {
+            valid = await verifyPin(saved.pin, matched.pin);
+            if (valid) {
+              const verifier = await createSessionVerifier(
+                matched.id,
+                matched.pin
+              );
+              saveAuthSession({
+                role: saved.role === 'admin' && matched.isAdmin ? 'admin' : 'conductor',
+                conductorId: matched.id,
+                verifier,
+              });
+            }
+          }
+          if (!cancelled && valid) {
+            setLoggedConductor(matched);
+            setAuthRole(
+              saved.role === 'admin' && matched.isAdmin ? 'admin' : 'conductor'
+            );
+            return;
+          }
+        }
+      } else if (saved.role === 'admin' && db.adminPin) {
+        let valid = false;
+        if (saved.verifier) {
+          const expected = await createSessionVerifier('admin', db.adminPin);
+          valid = saved.verifier === expected;
+        } else if (saved.pin) {
+          valid = await verifyPin(saved.pin, db.adminPin);
+          if (valid) {
+            const verifier = await createSessionVerifier('admin', db.adminPin);
+            saveAuthSession({ role: 'admin', verifier });
+          }
+        }
+        if (!cancelled && valid) {
+          setLoggedConductor(null);
+          setAuthRole('admin');
+          return;
+        }
+      }
+
+      if (!cancelled && initialCloudCheckDone) {
+        clearAuthSession();
+      }
+    };
+
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
   }, [
     authRole,
     db.isConfigured,
@@ -271,16 +350,22 @@ export const App: React.FC = () => {
       if (authRole === 'admin' && !updated.isAdmin) {
         setAuthRole('conductor');
       }
-      saveAuthSession({
-        role: nextRole,
-        conductorId: updated.id,
-        pin: updated.pin,
+      void createSessionVerifier(updated.id, updated.pin).then((verifier) => {
+        saveAuthSession({
+          role: nextRole,
+          conductorId: updated.id,
+          verifier,
+        });
       });
     }
   }, [db.conductors, loggedConductor, authRole]);
 
   useEffect(() => {
     const handleOnline = () => {
+      if (authRole === 'publisher_link') {
+        void flushPendingPublisherMutations();
+        return;
+      }
       void retryPendingCloudPush();
       setDb((prev) => {
         if (prev.offlineQueue.length === 0) return prev;
@@ -292,7 +377,7 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener('online', handleOnline);
     };
-  }, []);
+  }, [authRole]);
 
   const handleAddHousePoint = (
     pointData: {
@@ -307,42 +392,83 @@ export const App: React.FC = () => {
     },
     recordedByRole: 'publicador' | 'conductor' | 'admin'
   ) => {
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const todayStr = getLocalTodayIso(nowDate);
+    const { time, timeOfDay } = getLocalTimeOfDay(nowDate);
+    const safeCategory: HousePointCategory =
+      recordedByRole === 'publicador' ? 'no_en_casa' : pointData.category;
+    const isPermanent = safeCategory === 'no_visitar';
+
+    const { seqNumber, shortCode } = generateHouseShortCode(
+      db,
+      pointData.territoryId,
+      pointData.blockCode,
+      safeCategory
+    );
+
+    const newPoint: HousePoint = {
+      id: `hp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      territoryId: pointData.territoryId,
+      blockId: pointData.blockId,
+      blockCode: pointData.blockCode,
+      lat: pointData.lat,
+      lng: pointData.lng,
+      category: safeCategory,
+      status: isPermanent ? 'permanente' : 'no_en_casa',
+      label: pointData.label?.trim() ? pointData.label : `#${shortCode}`,
+      notes: pointData.notes,
+      seqNumber,
+      shortCode,
+      recordedByRole,
+      createdAt: now,
+      updatedAt: now,
+      attempts: isPermanent
+        ? []
+        : [{ date: todayStr, time, timeOfDay, outcome: 'no_en_casa' }],
+    };
+
+    const blockInProgress = pointData.blockId
+      ? db.blocks.find(
+          (b) => b.id === pointData.blockId && b.status === 'pendiente'
+        )
+      : undefined;
+
+    if (recordedByRole === 'publicador') {
+      setDb((prev) => {
+        let nextDb: AppDatabase = {
+          ...prev,
+          housePoints: [newPoint, ...prev.housePoints],
+          lastUpdated: now,
+        };
+        if (blockInProgress) {
+          nextDb = {
+            ...nextDb,
+            blocks: nextDb.blocks.map((b) =>
+              b.id === blockInProgress.id && b.status === 'pendiente'
+                ? {
+                    ...b,
+                    status: 'en_progreso',
+                    lastWorkedAt: todayStr,
+                    updatedAt: now,
+                  }
+                : b
+            ),
+          };
+        }
+        savePublisherCache(nextDb);
+        return nextDb;
+      });
+      void pushPublisherHouseMutation({
+        type: 'add',
+        point: newPoint,
+        blockInProgressId: blockInProgress?.id,
+        todayStr,
+      });
+      return;
+    }
+
     setDb((prev) => {
-      const nowDate = new Date();
-      const now = nowDate.toISOString();
-      const todayStr = getLocalTodayIso(nowDate);
-      const safeCategory: HousePointCategory =
-        recordedByRole === 'publicador' ? 'no_en_casa' : pointData.category;
-      const isPermanent = safeCategory === 'no_visitar';
-
-      const { seqNumber, shortCode } = generateHouseShortCode(
-        prev,
-        pointData.territoryId,
-        pointData.blockCode,
-        safeCategory
-      );
-
-      const newPoint: HousePoint = {
-        id: `hp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        territoryId: pointData.territoryId,
-        blockId: pointData.blockId,
-        blockCode: pointData.blockCode,
-        lat: pointData.lat,
-        lng: pointData.lng,
-        category: safeCategory,
-        status: isPermanent ? 'permanente' : 'no_en_casa',
-        label: pointData.label?.trim() ? pointData.label : `#${shortCode}`,
-        notes: pointData.notes,
-        seqNumber,
-        shortCode,
-        recordedByRole,
-        createdAt: now,
-        updatedAt: now,
-        attempts: isPermanent
-          ? []
-          : [{ date: todayStr, outcome: 'no_en_casa' }],
-      };
-
       let nextDb: AppDatabase = {
         ...prev,
         housePoints: [newPoint, ...prev.housePoints],
@@ -357,6 +483,7 @@ export const App: React.FC = () => {
                   ...b,
                   status: 'en_progreso',
                   lastWorkedAt: todayStr,
+                  updatedAt: now,
                 }
               : b
           ),
@@ -376,40 +503,166 @@ export const App: React.FC = () => {
     newStatus: HousePointStatus,
     note?: string
   ) => {
-    setDb((prev) => {
-      const targetPoint = prev.housePoints.find((p) => p.id === pointId);
-      if (!targetPoint) return prev;
+    const targetPoint = db.housePoints.find((p) => p.id === pointId);
+    if (!targetPoint) return;
 
-      const nowDate = new Date();
-      const now = nowDate.toISOString();
-      const todayStr = getLocalTodayIso(nowDate);
-      const updatedPoints = prev.housePoints.map((p) => {
-        if (p.id !== pointId) return p;
-        return {
-          ...p,
-          status: newStatus,
-          updatedAt: now,
-          attempts: [
-            ...p.attempts,
-            {
-              date: todayStr,
-              outcome: (newStatus === 'atendido' ? 'atendido' : 'no_en_casa') as
-                | 'atendido'
-                | 'no_en_casa',
-              note,
-            },
-          ],
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const todayStr = getLocalTodayIso(nowDate);
+    const { time, timeOfDay } = getLocalTimeOfDay(nowDate);
+
+    const updatedPoint: HousePoint = {
+      ...targetPoint,
+      status: newStatus,
+      updatedAt: now,
+      attempts: [
+        ...targetPoint.attempts,
+        {
+          date: todayStr,
+          time,
+          timeOfDay,
+          outcome: (newStatus === 'atendido' ? 'atendido' : 'no_en_casa') as
+            | 'atendido'
+            | 'no_en_casa',
+          note,
+        },
+      ],
+    };
+
+    if (authRole === 'publisher_link') {
+      setDb((prev) => {
+        const nextDb: AppDatabase = {
+          ...prev,
+          housePoints: prev.housePoints.map((p) =>
+            p.id === pointId ? updatedPoint : p
+          ),
+          lastUpdated: now,
         };
+        savePublisherCache(nextDb);
+        return nextDb;
       });
+      void pushPublisherHouseMutation({
+        type: 'update_status',
+        point: updatedPoint,
+        todayStr,
+      });
+      return;
+    }
 
-      let nextDb: AppDatabase = {
-        ...prev,
-        housePoints: updatedPoints,
-      };
-
-      nextDb = appendSyncAction(
-        nextDb,
+    setDb((prev) => {
+      const nextDb: AppDatabase = appendSyncAction(
+        {
+          ...prev,
+          housePoints: prev.housePoints.map((p) =>
+            p.id === pointId ? updatedPoint : p
+          ),
+        },
         `Actualizó casa "${targetPoint.label}" a ${newStatus}`
+      );
+      return saveDatabase(nextDb);
+    });
+  };
+
+  const handleEditHousePoint = (
+    pointId: string,
+    updates: {
+      label?: string;
+      notes?: string;
+      category?: HousePointCategory;
+      lat?: number;
+      lng?: number;
+      blockId?: string;
+      blockCode?: string;
+    }
+  ) => {
+    const target = db.housePoints.find((p) => p.id === pointId);
+    if (!target) return;
+
+    if (authRole === 'publisher_link') {
+      if (target.category === 'no_visitar' || updates.category === 'no_visitar') {
+        return;
+      }
+    }
+
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const todayStr = getLocalTodayIso(nowDate);
+
+    const nextLat = updates.lat ?? target.lat;
+    const nextLng = updates.lng ?? target.lng;
+    const coordsChanged =
+      updates.lat !== undefined || updates.lng !== undefined;
+
+    let nextBlockId =
+      updates.blockId !== undefined ? updates.blockId : target.blockId;
+    let nextBlockCode =
+      updates.blockCode !== undefined ? updates.blockCode : target.blockCode;
+
+    if (coordsChanged && updates.blockId === undefined) {
+      const matched = findBlockForCoordinates(db.blocks, target.territoryId, [
+        nextLat,
+        nextLng,
+      ]);
+      nextBlockId = matched?.id;
+      nextBlockCode = matched?.code;
+    }
+
+    const nextCategory =
+      authRole === 'publisher_link'
+        ? target.category
+        : updates.category ?? target.category;
+    const nextStatus: HousePointStatus =
+      nextCategory === 'no_visitar'
+        ? 'permanente'
+        : target.status === 'permanente'
+        ? 'no_en_casa'
+        : target.status;
+
+    const updatedPoint: HousePoint = {
+      ...target,
+      label:
+        updates.label !== undefined
+          ? updates.label.trim() || target.label
+          : target.label,
+      notes: updates.notes !== undefined ? updates.notes.trim() || undefined : target.notes,
+      category: nextCategory,
+      status: nextStatus,
+      lat: Number(nextLat.toFixed(6)),
+      lng: Number(nextLng.toFixed(6)),
+      blockId: nextBlockId,
+      blockCode: nextBlockCode,
+      updatedAt: now,
+    };
+
+    if (authRole === 'publisher_link') {
+      setDb((prev) => {
+        const nextDb: AppDatabase = {
+          ...prev,
+          housePoints: prev.housePoints.map((p) =>
+            p.id === pointId ? updatedPoint : p
+          ),
+          lastUpdated: now,
+        };
+        savePublisherCache(nextDb);
+        return nextDb;
+      });
+      void pushPublisherHouseMutation({
+        type: 'edit',
+        point: updatedPoint,
+        todayStr,
+      });
+      return;
+    }
+
+    setDb((prev) => {
+      const nextDb = appendSyncAction(
+        {
+          ...prev,
+          housePoints: prev.housePoints.map((p) =>
+            p.id === pointId ? updatedPoint : p
+          ),
+        },
+        `Editó casa "${updatedPoint.label}"`
       );
       return saveDatabase(nextDb);
     });
@@ -417,9 +670,10 @@ export const App: React.FC = () => {
 
   const handleDeleteHousePoint = (pointId: string) => {
     setDb((prev) => {
+      const withDeletion = recordDeletion(prev, 'hp', pointId);
       const nextDb: AppDatabase = {
-        ...prev,
-        housePoints: prev.housePoints.filter((p) => p.id !== pointId),
+        ...withDeletion,
+        housePoints: withDeletion.housePoints.filter((p) => p.id !== pointId),
       };
       return saveDatabase(nextDb);
     });
@@ -434,6 +688,7 @@ export const App: React.FC = () => {
       const targetBlock = prev.blocks.find((b) => b.id === blockId);
       if (!targetBlock) return prev;
 
+      const nowIso = new Date().toISOString();
       const todayStr = getLocalTodayIso();
       let nextDb: AppDatabase = {
         ...prev,
@@ -447,6 +702,7 @@ export const App: React.FC = () => {
               completedAt: todayStr,
               lastCompletedAt: todayStr,
               lastConductor: conductorName || b.lastConductor,
+              updatedAt: nowIso,
             };
           }
           return {
@@ -455,6 +711,7 @@ export const App: React.FC = () => {
             completedAt: undefined,
             lastCompletedAt: b.completedAt || b.lastCompletedAt || b.lastWorkedAt,
             lastConductor: conductorName || b.lastConductor,
+            updatedAt: nowIso,
           };
         }),
       };
@@ -472,12 +729,16 @@ export const App: React.FC = () => {
     assignees: TerritoryAssignee[],
     assignmentNotes?: string
   ) => {
+    const nowIso = new Date().toISOString();
     setDb((prev) =>
       saveDatabase({
         ...prev,
         territories: prev.territories.map((t) =>
           t.id === territoryId
-            ? syncTerritoryAssigneeFields(t, assignees, assignmentNotes)
+            ? {
+                ...syncTerritoryAssigneeFields(t, assignees, assignmentNotes),
+                updatedAt: nowIso,
+              }
             : t
         ),
       })
@@ -555,9 +816,12 @@ export const App: React.FC = () => {
             type="button"
             onClick={async () => {
               setInitialCloudCheckDone(false);
-              const cloudDb = await fetchCloudDatabase();
-              if (cloudDb && cloudDb.isConfigured) {
-                setDb(cloudDb);
+              const scopedDb = await fetchPublisherScopedDatabase(
+                publisherSlotId,
+                publisherTerritoryId
+              );
+              if (scopedDb && scopedDb.isConfigured) {
+                setDb(scopedDb);
               }
               setInitialCloudCheckDone(true);
             }}
@@ -576,9 +840,25 @@ export const App: React.FC = () => {
     return (
       <StartupWizard
         onCancel={db.isConfigured ? () => setIsWizardOpen(false) : undefined}
-        onCompleteWizard={(configuredDb) => {
+        onCompleteWizard={async (configuredDb) => {
           const sanitized = sanitizeDatabase(configuredDb);
-          const saved = saveDatabase(sanitized);
+          const nowIso = new Date().toISOString();
+          const hashedConductors = await Promise.all(
+            sanitized.conductors.map(async (c) => ({
+              ...c,
+              pin: c.pin ? await hashPin(c.pin) : c.pin,
+              updatedAt: c.updatedAt || nowIso,
+            }))
+          );
+          const hashedAdminPin = sanitized.adminPin
+            ? await hashPin(sanitized.adminPin)
+            : sanitized.adminPin;
+
+          const saved = saveDatabase({
+            ...sanitized,
+            conductors: hashedConductors,
+            adminPin: hashedAdminPin,
+          });
           setDb(saved);
           setIsWizardOpen(false);
           const firstAdmin =
@@ -587,10 +867,14 @@ export const App: React.FC = () => {
             null;
           setLoggedConductor(firstAdmin);
           setAuthRole('admin');
+          const verifier = await createSessionVerifier(
+            firstAdmin ? firstAdmin.id : 'admin',
+            firstAdmin ? firstAdmin.pin : saved.adminPin
+          );
           saveAuthSession({
             role: 'admin',
             conductorId: firstAdmin?.id,
-            pin: firstAdmin ? firstAdmin.pin : saved.adminPin,
+            verifier,
           });
           setMapOpenForTerritoryId(null);
           setIsGeneralMapOpen(false);
@@ -634,6 +918,17 @@ export const App: React.FC = () => {
             onMarkHouseVisited={(pointId, newStatus) =>
               handleUpdateHouseStatus(pointId, newStatus)
             }
+            onEditHousePoint={handleEditHousePoint}
+            onForceSync={async () => {
+              await flushPendingPublisherMutations();
+              const scoped = await fetchPublisherScopedDatabase(
+                publisherSlotId,
+                publisherTerritoryId
+              );
+              if (scoped && scoped.isConfigured) {
+                setDb(scoped);
+              }
+            }}
           />
         </ErrorBoundary>
       );
@@ -704,15 +999,52 @@ export const App: React.FC = () => {
             congregationName={db.congregationName}
             adminPin={db.adminPin}
             conductors={db.conductors}
-            onLoginSuccess={(role, conductor) => {
+            onLoginSuccess={async (role, conductor, rawPinUsed) => {
+              let effectiveConductor = conductor;
+              let effectiveAdminPin = db.adminPin;
+
+              // Migrar PIN heredado en texto plano a hash salteado al iniciar sesión
+              if (rawPinUsed) {
+                const nowIso = new Date().toISOString();
+                if (conductor && !isHashedPin(conductor.pin)) {
+                  const hashed = await hashPin(rawPinUsed);
+                  effectiveConductor = {
+                    ...conductor,
+                    pin: hashed,
+                    updatedAt: nowIso,
+                  };
+                  setDb((prev) =>
+                    saveDatabase({
+                      ...prev,
+                      conductors: prev.conductors.map((c) =>
+                        c.id === conductor.id ? effectiveConductor! : c
+                      ),
+                    })
+                  );
+                } else if (!conductor && db.adminPin && !isHashedPin(db.adminPin)) {
+                  const hashed = await hashPin(rawPinUsed);
+                  effectiveAdminPin = hashed;
+                  setDb((prev) =>
+                    saveDatabase({
+                      ...prev,
+                      adminPin: hashed,
+                    })
+                  );
+                }
+              }
+
               setAuthRole(role);
-              setLoggedConductor(conductor || null);
+              setLoggedConductor(effectiveConductor || null);
               setMapOpenForTerritoryId(null);
               setIsGeneralMapOpen(false);
+              const verifier = await createSessionVerifier(
+                effectiveConductor ? effectiveConductor.id : 'admin',
+                effectiveConductor ? effectiveConductor.pin : effectiveAdminPin
+              );
               saveAuthSession({
                 role,
-                conductorId: conductor?.id,
-                pin: conductor ? conductor.pin : db.adminPin,
+                conductorId: effectiveConductor?.id,
+                verifier,
               });
             }}
             onOpenWeeklySchedule={() => setIsWeeklyScheduleOpen(true)}
@@ -756,6 +1088,14 @@ export const App: React.FC = () => {
         </button>
 
         <div className="flex items-center gap-2">
+          <SyncStatusPill
+            pendingOfflineActions={db.offlineQueue.length}
+            onForceSync={async () => {
+              const merged = await forceSyncNow();
+              if (merged) setDb(merged);
+            }}
+          />
+
           <button
             type="button"
             onClick={() =>
@@ -779,10 +1119,15 @@ export const App: React.FC = () => {
                 const nextRole: 'admin' | 'conductor' =
                   authRole === 'admin' ? 'conductor' : 'admin';
                 setAuthRole(nextRole);
-                saveAuthSession({
-                  role: nextRole,
-                  conductorId: loggedConductor.id,
-                  pin: loggedConductor.pin,
+                void createSessionVerifier(
+                  loggedConductor.id,
+                  loggedConductor.pin
+                ).then((verifier) => {
+                  saveAuthSession({
+                    role: nextRole,
+                    conductorId: loggedConductor.id,
+                    verifier,
+                  });
                 });
               }}
               className={`px-3 py-2 rounded-xl font-extrabold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition shadow-sm ${
@@ -832,6 +1177,7 @@ export const App: React.FC = () => {
           <GeneralMapView
             territories={db.territories}
             blocks={db.blocks}
+            s13History={db.s13History}
             congregationName={db.congregationName}
             onBack={() => setIsGeneralMapOpen(false)}
           />
@@ -870,6 +1216,7 @@ export const App: React.FC = () => {
               )
             }
             onUpdateHouseStatus={handleUpdateHouseStatus}
+            onEditHousePoint={handleEditHousePoint}
             onDeleteHousePoint={handleDeleteHousePoint}
             onUpdateBlockStatus={handleUpdateBlockStatus}
             onCompleteWholeTerritory={handleCompleteWholeTerritory}
@@ -901,11 +1248,14 @@ export const App: React.FC = () => {
               handleCompleteWholeTerritory(territoryId, condName)
             }
             onMarkNotificationRead={(notifId) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
                   pushNotifications: prev.pushNotifications.map((n) =>
-                    n.id === notifId ? { ...n, readByConductor: true } : n
+                    n.id === notifId
+                      ? { ...n, readByConductor: true, updatedAt: nowIso }
+                      : n
                   ),
                 })
               );
@@ -1014,20 +1364,41 @@ export const App: React.FC = () => {
               });
             }}
             onAddConductor={(name, pin, isAdmin) => {
-              const newCond: ConductorUser = {
-                id: `cond-${Date.now()}`,
-                name,
-                pin,
-                isAdmin: Boolean(isAdmin),
-              };
-              setDb((prev) =>
-                saveDatabase({
-                  ...prev,
-                  conductors: [...prev.conductors, newCond],
-                })
-              );
+              const id = `cond-${Date.now()}`;
+              const nowIso = new Date().toISOString();
+              void hashPin(pin).then((hashedPin) => {
+                const newCond: ConductorUser = {
+                  id,
+                  name,
+                  pin: hashedPin,
+                  isAdmin: Boolean(isAdmin),
+                  updatedAt: nowIso,
+                };
+                setDb((prev) =>
+                  saveDatabase({
+                    ...prev,
+                    conductors: [...prev.conductors, newCond],
+                  })
+                );
+              });
+            }}
+            onResetConductorPin={(conductorId, newPin) => {
+              const nowIso = new Date().toISOString();
+              void hashPin(newPin).then((hashedPin) => {
+                setDb((prev) =>
+                  saveDatabase({
+                    ...prev,
+                    conductors: prev.conductors.map((c) =>
+                      c.id === conductorId
+                        ? { ...c, pin: hashedPin, updatedAt: nowIso }
+                        : c
+                    ),
+                  })
+                );
+              });
             }}
             onToggleConductorAdmin={(conductorId) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) => {
                 const target = prev.conductors.find(
                   (c) => c.id === conductorId
@@ -1042,7 +1413,9 @@ export const App: React.FC = () => {
                 return saveDatabase({
                   ...prev,
                   conductors: prev.conductors.map((c) =>
-                    c.id === conductorId ? { ...c, isAdmin: !c.isAdmin } : c
+                    c.id === conductorId
+                      ? { ...c, isAdmin: !c.isAdmin, updatedAt: nowIso }
+                      : c
                   ),
                 });
               });
@@ -1058,18 +1431,21 @@ export const App: React.FC = () => {
                 if (target?.isAdmin && adminCount <= 1) {
                   return prev;
                 }
+                const withDeletion = recordDeletion(prev, 'cond', conductorId);
                 return saveDatabase({
-                  ...prev,
-                  conductors: prev.conductors.filter(
+                  ...withDeletion,
+                  conductors: withDeletion.conductors.filter(
                     (c) => c.id !== conductorId
                   ),
                 });
               });
             }}
             onAddScheduleSlot={(slotData, assignmentModes) => {
+              const nowIso = new Date().toISOString();
               const newSlot: ScheduleSlot = {
                 ...slotData,
                 id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                updatedAt: nowIso,
               };
               const assignDate = slotData.date || getLocalTodayIso();
               const slotTerritorySet = new Set(slotData.territoryIds);
@@ -1093,20 +1469,25 @@ export const App: React.FC = () => {
                       mode === 'replace'
                         ? slotAssignees
                         : [...existing, ...slotAssignees];
-                    return syncTerritoryAssigneeFields(t, nextAssignees);
+                    return {
+                      ...syncTerritoryAssigneeFields(t, nextAssignees),
+                      updatedAt: nowIso,
+                    };
                   }),
                 })
               );
             }}
             onDeleteScheduleSlot={(slotId) => {
-              setDb((prev) =>
-                saveDatabase({
-                  ...prev,
-                  schedule: prev.schedule.filter((s) => s.id !== slotId),
-                })
-              );
+              setDb((prev) => {
+                const withDeletion = recordDeletion(prev, 'slot', slotId);
+                return saveDatabase({
+                  ...withDeletion,
+                  schedule: withDeletion.schedule.filter((s) => s.id !== slotId),
+                });
+              });
             }}
             onUpdateScheduleSlot={(updatedSlot, assignmentModes) => {
+              const nowIso = new Date().toISOString();
               const assignDate = updatedSlot.date || getLocalTodayIso();
               const slotTerritorySet = new Set(updatedSlot.territoryIds);
               const slotConds = getSlotConductors(updatedSlot);
@@ -1120,7 +1501,9 @@ export const App: React.FC = () => {
                 saveDatabase({
                   ...prev,
                   schedule: prev.schedule.map((s) =>
-                    s.id === updatedSlot.id ? updatedSlot : s
+                    s.id === updatedSlot.id
+                      ? { ...updatedSlot, updatedAt: nowIso }
+                      : s
                   ),
                   territories: prev.territories.map((t) => {
                     if (!slotTerritorySet.has(t.id) || slotAssignees.length === 0)
@@ -1131,41 +1514,70 @@ export const App: React.FC = () => {
                       mode === 'replace'
                         ? slotAssignees
                         : [...existing, ...slotAssignees];
-                    return syncTerritoryAssigneeFields(t, nextAssignees);
+                    return {
+                      ...syncTerritoryAssigneeFields(t, nextAssignees),
+                      updatedAt: nowIso,
+                    };
                   }),
                 })
               );
             }}
             onUpdateCustomLocations={(locations: MeetingLocation[]) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
-                  customLocations: locations,
+                  customLocations: locations.map((loc) => ({
+                    ...loc,
+                    updatedAt: loc.updatedAt || nowIso,
+                  })),
                 })
               );
             }}
             onSaveTerritory={(updatedTerr) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
                   territories: prev.territories.map((t) =>
-                    t.id === updatedTerr.id ? updatedTerr : t
+                    t.id === updatedTerr.id
+                      ? { ...updatedTerr, updatedAt: nowIso }
+                      : t
                   ),
                 })
               );
             }}
             onCreateTerritory={(newTerr) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
-                  territories: [...prev.territories, newTerr],
+                  territories: [
+                    ...prev.territories,
+                    { ...newTerr, updatedAt: nowIso },
+                  ],
                 })
               );
             }}
             onDeleteTerritory={(territoryId) => {
-              setDb((prev) =>
-                saveDatabase({
+              const nowIso = new Date().toISOString();
+              setDb((prev) => {
+                const nextDeleted = { ...(prev.deletedIds || {}) };
+                nextDeleted[`terr:${territoryId}`] = nowIso;
+                prev.blocks
+                  .filter((b) => b.territoryId === territoryId)
+                  .forEach((b) => {
+                    nextDeleted[`blk:${b.id}`] = nowIso;
+                  });
+                prev.housePoints
+                  .filter((hp) => hp.territoryId === territoryId)
+                  .forEach((hp) => {
+                    nextDeleted[`hp:${hp.id}`] = nowIso;
+                  });
+
+                return saveDatabase({
                   ...prev,
+                  deletedIds: nextDeleted,
                   territories: prev.territories.filter(
                     (t) => t.id !== territoryId
                   ),
@@ -1180,11 +1592,13 @@ export const App: React.FC = () => {
                     territoryIds: (s.territoryIds || []).filter(
                       (id) => id !== territoryId
                     ),
+                    updatedAt: nowIso,
                   })),
-                })
-              );
+                });
+              });
             }}
             onSaveBlock={(updatedBlock) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) => {
                 const oldBlock = prev.blocks.find(
                   (b) => b.id === updatedBlock.id
@@ -1200,7 +1614,9 @@ export const App: React.FC = () => {
                 return saveDatabase({
                   ...prev,
                   blocks: prev.blocks.map((b) =>
-                    b.id === updatedBlock.id ? updatedBlock : b
+                    b.id === updatedBlock.id
+                      ? { ...updatedBlock, updatedAt: nowIso }
+                      : b
                   ),
                   housePoints: prev.housePoints.map((hp) => {
                     if (hp.blockId !== updatedBlock.id) return hp;
@@ -1220,16 +1636,18 @@ export const App: React.FC = () => {
                       territoryId: updatedBlock.territoryId,
                       blockCode: updatedBlock.code,
                       shortCode: nextShortCode,
+                      updatedAt: nowIso,
                     };
                   }),
                 });
               });
             }}
             onCreateBlock={(newBlock) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
-                  blocks: [...prev.blocks, newBlock],
+                  blocks: [...prev.blocks, { ...newBlock, updatedAt: nowIso }],
                   housePoints: prev.housePoints.map((hp) => {
                     if (
                       hp.territoryId === newBlock.territoryId &&
@@ -1240,6 +1658,7 @@ export const App: React.FC = () => {
                         ...hp,
                         blockId: newBlock.id,
                         blockCode: newBlock.code,
+                        updatedAt: nowIso,
                       };
                     }
                     return hp;
@@ -1248,14 +1667,16 @@ export const App: React.FC = () => {
               );
             }}
             onDeleteBlock={(blockId) => {
+              const nowIso = new Date().toISOString();
               setDb((prev) => {
-                const remainingBlocks = prev.blocks.filter(
+                const withDeletion = recordDeletion(prev, 'blk', blockId);
+                const remainingBlocks = withDeletion.blocks.filter(
                   (b) => b.id !== blockId
                 );
                 return saveDatabase({
-                  ...prev,
+                  ...withDeletion,
                   blocks: remainingBlocks,
-                  housePoints: prev.housePoints.map((hp) => {
+                  housePoints: withDeletion.housePoints.map((hp) => {
                     if (hp.blockId !== blockId) return hp;
                     const fallback = findBlockForCoordinates(
                       remainingBlocks,
@@ -1267,12 +1688,14 @@ export const App: React.FC = () => {
                         ...hp,
                         blockId: fallback.id,
                         blockCode: fallback.code,
+                        updatedAt: nowIso,
                       };
                     }
                     return {
                       ...hp,
                       blockId: undefined,
                       blockCode: undefined,
+                      updatedAt: nowIso,
                     };
                   }),
                 });
@@ -1309,6 +1732,7 @@ export const App: React.FC = () => {
                   body: params.body,
                   createdAt: nowIso,
                   readByConductor: false,
+                  updatedAt: nowIso,
                 })
               );
               setDb((prev) =>
@@ -1326,11 +1750,24 @@ export const App: React.FC = () => {
             }
             onUpdateTerritoryAssignees={handleUpdateTerritoryAssignees}
             onUpdateCongregationSettings={(name, pin) => {
+              const trimmedPin = pin.trim();
+              if (trimmedPin && !isHashedPin(trimmedPin)) {
+                void hashPin(trimmedPin).then((hashed) => {
+                  setDb((prev) =>
+                    saveDatabase({
+                      ...prev,
+                      congregationName: name.trim() || prev.congregationName,
+                      adminPin: hashed,
+                    })
+                  );
+                });
+                return;
+              }
               setDb((prev) =>
                 saveDatabase({
                   ...prev,
                   congregationName: name.trim() || prev.congregationName,
-                  adminPin: pin.trim() || prev.adminPin,
+                  adminPin: trimmedPin || prev.adminPin,
                 })
               );
             }}

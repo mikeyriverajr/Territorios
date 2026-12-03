@@ -3,16 +3,28 @@ import L from 'leaflet';
 import {
   ArrowLeft,
   Crosshair,
+  Flame,
   Layers,
   Maximize2,
   MapPin,
+  Palette,
   Search,
   Users,
   X,
 } from 'lucide-react';
-import { Block, LatLngTuple, Territory } from '../types/territory';
+import {
+  AppDatabase,
+  Block,
+  LatLngTuple,
+  S13Record,
+  Territory,
+} from '../types/territory';
 import { getPolygonCentroid, isPointInPolygon } from '../services/kmlImporter';
-import { getTerritoryAssignees } from '../services/storageAndSync';
+import {
+  getBlankLiveDatabase,
+  getTerritoryAssignees,
+} from '../services/storageAndSync';
+import { getCongregationCoverageSummary } from '../services/territoryAnalytics';
 import { useLiveGps } from '../hooks/useLiveGps';
 import {
   GpsLayerHandle,
@@ -23,6 +35,7 @@ import {
 interface GeneralMapViewProps {
   territories: Territory[];
   blocks: Block[];
+  s13History?: S13Record[];
   congregationName?: string;
   onBack: () => void;
 }
@@ -58,10 +71,14 @@ function escapeHtml(text: string): string {
 export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
   territories,
   blocks,
+  s13History = [],
   congregationName,
   onBack,
 }) => {
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
+  const [colorMode, setColorMode] = useState<'territory' | 'health'>(
+    'territory'
+  );
   const [selectedTerritoryId, setSelectedTerritoryId] = useState<string | null>(
     null
   );
@@ -129,6 +146,17 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
     });
     return map;
   }, [sortedTerritories]);
+
+  const coverageSummary = useMemo(() => {
+    const slice: AppDatabase = {
+      ...getBlankLiveDatabase(),
+      isConfigured: true,
+      territories,
+      blocks,
+      s13History,
+    };
+    return getCongregationCoverageSummary(slice);
+  }, [territories, blocks, s13History]);
 
   const filteredTerritoriesForJump = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -281,7 +309,11 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
 
     sortedTerritories.forEach((t) => {
       if (t.polygon.length < 3) return;
-      const color = territoryColorMap.get(t.id) || '#2563eb';
+      const health = coverageSummary.healthByTerritoryId[t.id];
+      const color =
+        colorMode === 'health' && health
+          ? health.colorHex
+          : territoryColorMap.get(t.id) || '#2563eb';
       const isSelected = t.id === selectedTerritoryId;
 
       const poly = L.polygon(t.polygon, {
@@ -325,7 +357,14 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       });
     });
 
-  }, [sortedTerritories, territoryColorMap, selectedTerritoryId, hasMapPolygons]);
+  }, [
+    sortedTerritories,
+    territoryColorMap,
+    coverageSummary,
+    colorMode,
+    selectedTerritoryId,
+    hasMapPolygons,
+  ]);
 
   // Marcador GPS en vivo con haz de dirección (sin redibujar territorios)
   useEffect(() => {
@@ -355,8 +394,13 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
     }
   };
 
+  const selectedHealth = selectedTerritory
+    ? coverageSummary.healthByTerritoryId[selectedTerritory.id]
+    : null;
   const selectedColor = selectedTerritory
-    ? territoryColorMap.get(selectedTerritory.id) || '#2563eb'
+    ? colorMode === 'health' && selectedHealth
+      ? selectedHealth.colorHex
+      : territoryColorMap.get(selectedTerritory.id) || '#2563eb'
     : '#2563eb';
   const selectedBlocks = selectedTerritory
     ? blocks.filter((b) => b.territoryId === selectedTerritory.id)
@@ -442,6 +486,31 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
           <button
             type="button"
             onClick={() =>
+              setColorMode(colorMode === 'territory' ? 'health' : 'territory')
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold text-xs cursor-pointer border transition ${
+              colorMode === 'health'
+                ? 'bg-amber-500 text-slate-950 border-amber-600'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+            }`}
+            title="Alternar entre colores por territorio o mapa de antigüedad de cobertura"
+          >
+            {colorMode === 'health' ? (
+              <>
+                <Palette className="w-3.5 h-3.5" />
+                <span>Colores</span>
+              </>
+            ) : (
+              <>
+                <Flame className="w-3.5 h-3.5 text-orange-600" />
+                <span>Antigüedad</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
               setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
             }
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer"
@@ -504,6 +573,31 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
           </div>
         ) : (
           <div ref={mapContainerRef} className="w-full h-full z-0 bg-slate-900" />
+        )}
+
+        {/* Leyenda de Antigüedad cuando está activo el mapa de cobertura */}
+        {colorMode === 'health' && (
+          <div className="absolute top-3 right-3 z-[1000] bg-slate-900/90 backdrop-blur-xs text-white rounded-2xl p-2.5 border border-white/15 shadow-xl text-[11px] space-y-1">
+            <div className="font-black uppercase tracking-wider text-amber-300 text-[10px]">
+              Estado de cobertura
+            </div>
+            <div className="flex items-center gap-1.5 font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#10b981] shrink-0" />
+              <span>Al día (&lt; 90d)</span>
+            </div>
+            <div className="flex items-center gap-1.5 font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b] shrink-0" />
+              <span>Próximo (90–180d)</span>
+            </div>
+            <div className="flex items-center gap-1.5 font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#dc2626] shrink-0" />
+              <span>Atrasado (+180d / Nunca)</span>
+            </div>
+            <div className="flex items-center gap-1.5 font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#7c3aed] shrink-0" />
+              <span>Estancado (+4 meses asig.)</span>
+            </div>
+          </div>
         )}
 
         {/* Botón flotante de GPS */}
@@ -589,6 +683,21 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {selectedHealth && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-extrabold text-slate-800">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: selectedHealth.colorHex }}
+                  />
+                  {selectedHealth.label}
+                </span>
+                <span className="font-bold text-slate-600">
+                  {selectedHealth.reason}
+                </span>
+              </div>
+            )}
 
             <button
               type="button"

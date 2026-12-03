@@ -1,5 +1,21 @@
-const CACHE_NAME = 'terrimap-pwa-v4';
+const CACHE_NAME = 'terrimap-pwa-v5';
 const TILE_CACHE_NAME = 'territorios-map-tiles-v1';
+const MAX_TILE_CACHE_ENTRIES = 1500;
+let tileWriteCounter = 0;
+
+async function trimTileCache(maxEntries = MAX_TILE_CACHE_ENTRIES) {
+  try {
+    const cache = await caches.open(TILE_CACHE_NAME);
+    const keys = await cache.keys();
+    if (keys.length <= maxEntries) return;
+    const excess = keys.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      await cache.delete(keys[i]);
+    }
+  } catch {
+    // Ignore cache trim errors
+  }
+}
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -60,6 +76,10 @@ self.addEventListener('fetch', (event) => {
             .then((networkResponse) => {
               if (networkResponse && networkResponse.status === 200) {
                 cache.put(event.request, networkResponse.clone());
+                tileWriteCounter += 1;
+                if (tileWriteCounter % 25 === 0) {
+                  void trimTileCache();
+                }
               }
               return networkResponse;
             })
@@ -111,4 +131,14 @@ self.addEventListener('notificationclick', (event) => {
       }
     })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'TRIM_TILE_CACHE') {
+    const maxEntries =
+      typeof event.data.maxEntries === 'number'
+        ? event.data.maxEntries
+        : MAX_TILE_CACHE_ENTRIES;
+    event.waitUntil(trimTileCache(maxEntries));
+  }
 });
