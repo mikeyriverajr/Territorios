@@ -3,11 +3,14 @@ import L from 'leaflet';
 import {
   ArrowLeft,
   Crosshair,
+  ExternalLink,
   Flame,
   Layers,
   Maximize2,
   MapPin,
+  Navigation,
   Palette,
+  Radio,
   Search,
   Users,
   X,
@@ -15,6 +18,7 @@ import {
 import {
   AppDatabase,
   Block,
+  ConductorLiveLocation,
   LatLngTuple,
   S13Record,
   Territory,
@@ -26,9 +30,15 @@ import {
 } from '../services/storageAndSync';
 import { getCongregationCoverageSummary } from '../services/territoryAnalytics';
 import { useLiveGps } from '../hooks/useLiveGps';
+import { useActiveConductorLocations } from '../hooks/useActiveConductorLocations';
+import { getLocationFreshness } from '../services/liveLocationService';
+import { getGoogleMapsNavigationUrl } from '../services/notificationHelper';
 import {
+  ConductorMarkerEntry,
   GpsLayerHandle,
+  removeConductorLocationsFromMap,
   removeGpsMarkerFromMap,
+  syncConductorLocationsOnMap,
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
 
@@ -37,6 +47,7 @@ interface GeneralMapViewProps {
   blocks: Block[];
   s13History?: S13Record[];
   congregationName?: string;
+  showLiveConductors?: boolean;
   onBack: () => void;
 }
 
@@ -73,6 +84,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
   blocks,
   s13History = [],
   congregationName,
+  showLiveConductors = false,
   onBack,
 }) => {
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
@@ -85,6 +97,9 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [gpsActive, setGpsActive] = useState<boolean>(false);
   const [gpsMessage, setGpsMessage] = useState<string>('');
+  const [showLivePanel, setShowLivePanel] = useState<boolean>(false);
+  const [selectedLiveConductor, setSelectedLiveConductor] =
+    useState<ConductorLiveLocation | null>(null);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -92,6 +107,11 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
   const currentTileStyleRef = useRef<'satelite' | 'calles' | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const gpsLayerRef = useRef<GpsLayerHandle | null>(null);
+  const conductorMarkersRef = useRef<Map<string, ConductorMarkerEntry>>(new Map());
+
+  const { locations: activeConductors } = useActiveConductorLocations({
+    enabled: showLiveConductors,
+  });
 
   const {
     coords: userGps,
@@ -259,6 +279,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       removeGpsMarkerFromMap(map, gpsLayerRef);
+      removeConductorLocationsFromMap(map, conductorMarkersRef);
       map.remove();
       mapRef.current = null;
       tileLayerRef.current = null;
@@ -376,6 +397,24 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       userAccuracy
     );
   }, [userGps, userHeading, userAccuracy, hasMapPolygons]);
+
+  // Marcadores de conductores activos en vivo (vista del Siervo de Territorios)
+  useEffect(() => {
+    if (!showLiveConductors) {
+      removeConductorLocationsFromMap(mapRef.current, conductorMarkersRef);
+      return;
+    }
+    syncConductorLocationsOnMap(
+      mapRef.current,
+      conductorMarkersRef,
+      activeConductors,
+      (loc) => {
+        setSelectedTerritoryId(null);
+        setSelectedLiveConductor(loc);
+        mapRef.current?.setView([loc.lat, loc.lng], 16, { animate: true });
+      }
+    );
+  }, [showLiveConductors, activeConductors, hasMapPolygons]);
 
   const handleActivateGps = () => {
     if (typeof window === 'undefined' || !('geolocation' in navigator)) {
@@ -518,6 +557,26 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
             <Layers className="w-3.5 h-3.5 text-amber-300" />
             <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
           </button>
+
+          {showLiveConductors && (
+            <button
+              type="button"
+              onClick={() => setShowLivePanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-extrabold text-xs cursor-pointer border transition ${
+                activeConductors.length > 0
+                  ? 'bg-violet-700 hover:bg-violet-800 text-white border-violet-900'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+              }`}
+              title="Ver conductores activos en vivo"
+            >
+              <Radio
+                className={`w-3.5 h-3.5 ${
+                  activeConductors.length > 0 ? 'animate-pulse text-emerald-300' : 'text-slate-400'
+                }`}
+              />
+              <span>{activeConductors.length} en vivo</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -615,6 +674,132 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
             <span>Mi ubicación GPS</span>
           </button>
         </div>
+
+        {/* Panel desplegable de conductores activos en vivo */}
+        {showLiveConductors && showLivePanel && (
+          <div className="absolute top-3 left-3 z-[1001] w-72 max-w-[calc(100vw-24px)] bg-white rounded-2xl shadow-2xl border-2 border-violet-600 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <span className="font-black text-xs uppercase tracking-wider text-violet-800 flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5" />
+                Conductores en vivo ({activeConductors.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowLivePanel(false)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {activeConductors.length === 0 ? (
+              <p className="text-xs text-slate-600 font-medium py-1">
+                No hay conductores compartiendo ubicación en este momento.
+              </p>
+            ) : (
+              <div className="max-h-56 overflow-y-auto space-y-1.5">
+                {activeConductors.map((loc) => {
+                  const freshness = getLocationFreshness(loc.updatedAt);
+                  return (
+                    <button
+                      key={loc.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTerritoryId(null);
+                        setSelectedLiveConductor(loc);
+                        setShowLivePanel(false);
+                        mapRef.current?.setView([loc.lat, loc.lng], 16, {
+                          animate: true,
+                        });
+                      }}
+                      className="w-full text-left p-2 rounded-xl bg-slate-50 hover:bg-violet-50 border border-slate-200 hover:border-violet-300 transition cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-xs text-slate-900 truncate">
+                          {loc.conductorName}
+                        </span>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold ${
+                            freshness.status === 'live'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : freshness.status === 'recent'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {freshness.label}
+                        </span>
+                      </div>
+                      {loc.territoryName && (
+                        <div className="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">
+                          📍 {loc.territoryName}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tarjeta flotante de conductor seleccionado */}
+        {showLiveConductors && selectedLiveConductor && !selectedTerritory && (
+          <div className="absolute bottom-16 sm:bottom-4 left-3 right-3 sm:left-auto sm:right-4 sm:w-80 z-[1001] bg-white rounded-2xl shadow-2xl border-2 border-violet-700 p-4 space-y-2.5">
+            {(() => {
+              const freshness = getLocationFreshness(
+                selectedLiveConductor.updatedAt
+              );
+              return (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span
+                        className={`inline-block text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                          freshness.status === 'live'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : freshness.status === 'recent'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {freshness.label}
+                      </span>
+                      <div className="font-black text-base text-slate-900 mt-1 truncate">
+                        {selectedLiveConductor.conductorName}
+                      </div>
+                      {selectedLiveConductor.territoryName && (
+                        <div className="text-xs font-bold text-slate-600">
+                          📍 {selectedLiveConductor.territoryName}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLiveConductor(null)}
+                      className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                  <a
+                    href={getGoogleMapsNavigationUrl(
+                      selectedLiveConductor.lat,
+                      selectedLiveConductor.lng,
+                      'driving'
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2 px-3 rounded-xl bg-violet-700 hover:bg-violet-800 text-white font-extrabold text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>Ir hacia su ubicación</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </>
+              );
+            })()}
+          </div>
+        )}
 
         {/* Tarjeta flotante informativa al tocar un territorio (solo lectura) */}
         {selectedTerritory && (

@@ -1,5 +1,6 @@
 import L from 'leaflet';
-import { LatLngTuple } from '../types/territory';
+import { ConductorLiveLocation, LatLngTuple } from '../types/territory';
+import { getLocationFreshness } from './liveLocationService';
 
 export interface GpsLayerHandle {
   marker: L.Marker;
@@ -157,4 +158,130 @@ export function removeGpsMarkerFromMap(
     }
   }
   handleRef.current = null;
+}
+
+export interface ConductorMarkerEntry {
+  marker: L.Marker;
+  signature: string;
+  location: ConductorLiveLocation;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildConductorBeaconIcon(loc: ConductorLiveLocation): {
+  icon: L.DivIcon;
+  signature: string;
+} {
+  const freshness = getLocationFreshness(loc.updatedAt);
+  const signature = `${loc.conductorName}|${freshness.status}|${freshness.label}`;
+
+  const color =
+    freshness.status === 'live'
+      ? '#7c3aed'
+      : freshness.status === 'recent'
+      ? '#d97706'
+      : '#64748b';
+  const ringRgba =
+    freshness.status === 'live'
+      ? 'rgba(124,58,237,0.32)'
+      : freshness.status === 'recent'
+      ? 'rgba(217,119,6,0.28)'
+      : 'rgba(100,116,139,0.22)';
+  const pingHtml =
+    freshness.status === 'live'
+      ? `<div style="position:absolute;top:2px;left:50%;transform:translateX(-50%);width:30px;height:30px;border-radius:9999px;background:${ringRgba};animation:ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;pointer-events:none;"></div>`
+      : '';
+
+  const safeName = escapeHtml(loc.conductorName || 'Conductor');
+  const safeFreshness = escapeHtml(freshness.label);
+
+  const icon = L.divIcon({
+    className: 'conductor-live-beacon',
+    html: `<div style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:auto;cursor:pointer;transform:translate(-50%,-16px);">
+      <div style="position:relative;width:34px;height:34px;display:flex;align-items:center;justify-content:center;">
+        ${pingHtml}
+        <div style="position:relative;width:24px;height:24px;border-radius:9999px;background:${color};border:2.5px solid #ffffff;box-shadow:0 2px 8px rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;color:#ffffff;font-size:12px;font-weight:900;line-height:1;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        </div>
+      </div>
+      <div style="margin-top:-2px;background:rgba(15,23,42,0.92);color:#ffffff;padding:2px 7px;border-radius:9999px;border:1.5px solid ${color};box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;font-size:10px;font-weight:800;line-height:1.25;display:flex;align-items:center;gap:4px;">
+        <span>${safeName}</span>
+        <span style="color:${freshness.status === 'live' ? '#c4b5fd' : freshness.status === 'recent' ? '#fcd34d' : '#cbd5e1'};font-weight:700;">· ${safeFreshness}</span>
+      </div>
+    </div>`,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+  });
+
+  return { icon, signature };
+}
+
+export function syncConductorLocationsOnMap(
+  map: L.Map | null,
+  markersMapRef: React.MutableRefObject<Map<string, ConductorMarkerEntry>>,
+  locations: ConductorLiveLocation[],
+  onSelectConductor?: (loc: ConductorLiveLocation) => void
+): void {
+  if (!map) return;
+
+  const activeIds = new Set(locations.map((l) => l.conductorId));
+
+  // Remove stale or vanished markers
+  for (const [conductorId, entry] of markersMapRef.current.entries()) {
+    if (!activeIds.has(conductorId)) {
+      map.removeLayer(entry.marker);
+      markersMapRef.current.delete(conductorId);
+    }
+  }
+
+  for (const loc of locations) {
+    const existing = markersMapRef.current.get(loc.conductorId);
+    const { icon, signature } = buildConductorBeaconIcon(loc);
+
+    if (!existing) {
+      const marker = L.marker([loc.lat, loc.lng], {
+        icon,
+        zIndexOffset: 650,
+        interactive: true,
+        keyboard: false,
+      }).addTo(map);
+
+      const entry: ConductorMarkerEntry = {
+        marker,
+        signature,
+        location: loc,
+      };
+      marker.on('click', (e) => {
+        L.DomEvent.stopPropagation(e);
+        onSelectConductor?.(entry.location);
+      });
+      markersMapRef.current.set(loc.conductorId, entry);
+    } else {
+      existing.location = loc;
+      existing.marker.setLatLng([loc.lat, loc.lng]);
+      if (existing.signature !== signature) {
+        existing.marker.setIcon(icon);
+        existing.signature = signature;
+      }
+    }
+  }
+}
+
+export function removeConductorLocationsFromMap(
+  map: L.Map | null,
+  markersMapRef: React.MutableRefObject<Map<string, ConductorMarkerEntry>>
+): void {
+  for (const entry of markersMapRef.current.values()) {
+    if (map) {
+      map.removeLayer(entry.marker);
+    }
+  }
+  markersMapRef.current.clear();
 }

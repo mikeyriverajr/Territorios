@@ -56,7 +56,10 @@ import {
   isHashedPin,
   verifyPin,
 } from './services/pinSecurity';
-import { isPointInPolygon } from './services/kmlImporter';
+import {
+  isPointInPolygon
+} from './services/kmlImporter';
+import { clearConductorLiveLocation } from './services/liveLocationService';
 import { StartupWizard } from './components/StartupWizard';
 import { LoginView } from './components/LoginView';
 import { ConductorPortal } from './components/ConductorPortal';
@@ -1180,6 +1183,11 @@ export const App: React.FC = () => {
 
           <button
             onClick={() => {
+              const activeId =
+                loggedConductor?.id || (authRole === 'admin' ? 'admin' : '');
+              if (activeId) {
+                void clearConductorLiveLocation(activeId, { keepalive: true });
+              }
               clearAuthSession();
               setAuthRole(null);
               setLoggedConductor(null);
@@ -1202,6 +1210,7 @@ export const App: React.FC = () => {
             blocks={db.blocks}
             s13History={db.s13History}
             congregationName={db.congregationName}
+            showLiveConductors={authRole === 'admin'}
             onBack={() => setIsGeneralMapOpen(false)}
           />
         ) : mapOpenForTerritoryId ? (
@@ -1211,6 +1220,13 @@ export const App: React.FC = () => {
             housePoints={db.housePoints}
             activeTerritoryId={mapOpenForTerritoryId}
             activeSlot={activeSlotForMap}
+            currentConductor={
+              loggedConductor
+                ? { id: loggedConductor.id, name: loggedConductor.name }
+                : authRole === 'admin'
+                ? { id: 'admin', name: 'Siervo de Territorios' }
+                : null
+            }
             canSwitchAllTerritories={authRole === 'admin'}
             allowedTerritoryIds={
               authRole === 'admin'

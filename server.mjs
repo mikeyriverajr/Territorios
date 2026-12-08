@@ -7,6 +7,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, 'dist');
 const CLOUD_DB_FILE = path.resolve(__dirname, '.cloud-db.json');
 const PORT = Number(process.env.PORT || 5173);
+const LIVE_LOCATION_TTL_MS = 15 * 60 * 1000;
+const liveLocationsStore = new Map();
+
+function pruneExpiredLiveLocations() {
+  const now = Date.now();
+  for (const [key, entry] of liveLocationsStore.entries()) {
+    const ts = Date.parse(entry.updatedAt || '');
+    if (!Number.isFinite(ts) || now - ts > LIVE_LOCATION_TTL_MS) {
+      liveLocationsStore.delete(key);
+    }
+  }
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -21,6 +33,115 @@ const MIME_TYPES = {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  // Endpoint de ubicaciones en vivo de conductores (/api/live-locations)
+  if (url.pathname === '/api/live-locations') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    pruneExpiredLiveLocations();
+
+    if (req.method === 'GET') {
+      const congId = url.searchParams.get('congregationId') || 'main';
+      const slotId = url.searchParams.get('slotId');
+      const terrRaw = url.searchParams.get('territoryIds') || '';
+      const terrSet = new Set(
+        terrRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      const hasScope = Boolean(slotId || terrSet.size > 0);
+      const list = Array.from(liveLocationsStore.values()).filter((entry) => {
+        if ((entry.congregationId || 'main') !== congId) return false;
+        if (!hasScope) return true;
+        return (
+          (slotId && entry.slotId === slotId) ||
+          (entry.territoryId && terrSet.has(entry.territoryId))
+        );
+      });
+      res.statusCode = 200;
+      res.end(JSON.stringify(list));
+      return;
+    }
+
+    if (req.method === 'POST') {
+      const MAX_BODY_BYTES = 64 * 1024;
+      let body = '';
+      let tooLarge = false;
+      req.on('error', () => {
+        if (!res.headersSent) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false }));
+        }
+      });
+      req.on('data', (chunk) => {
+        if (tooLarge) return;
+        body += chunk;
+        if (Buffer.byteLength(body, 'utf-8') > MAX_BODY_BYTES) {
+          tooLarge = true;
+          res.statusCode = 413;
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
+          req.destroy();
+        }
+      });
+      req.on('end', () => {
+        if (tooLarge) return;
+        try {
+          const parsed = JSON.parse(body);
+          if (
+            !parsed ||
+            typeof parsed.conductorId !== 'string' ||
+            !Number.isFinite(parsed.lat) ||
+            !Number.isFinite(parsed.lng)
+          ) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ ok: false }));
+            return;
+          }
+          const congregationId = String(parsed.congregationId || 'main').trim() || 'main';
+          const id =
+            typeof parsed.id === 'string' && parsed.id
+              ? parsed.id
+              : `${congregationId}:${parsed.conductorId}`;
+          const record = {
+            id,
+            congregationId,
+            conductorId: parsed.conductorId,
+            conductorName: String(parsed.conductorName || 'Conductor'),
+            lat: parsed.lat,
+            lng: parsed.lng,
+            accuracy: typeof parsed.accuracy === 'number' ? parsed.accuracy : null,
+            heading: typeof parsed.heading === 'number' ? parsed.heading : null,
+            slotId: parsed.slotId ? String(parsed.slotId) : null,
+            territoryId: parsed.territoryId ? String(parsed.territoryId) : null,
+            territoryName: parsed.territoryName ? String(parsed.territoryName) : null,
+            updatedAt: new Date().toISOString(),
+          };
+          liveLocationsStore.set(id, record);
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false }));
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      const id = url.searchParams.get('id');
+      if (id) {
+        liveLocationsStore.delete(id);
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    res.statusCode = 405;
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
 
   // Endpoint de lectura restringida para publicadores (/api/publisher-state)
   if (url.pathname === '/api/publisher-state' && req.method === 'GET') {

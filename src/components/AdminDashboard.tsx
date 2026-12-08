@@ -28,6 +28,7 @@ import {
   List,
   Map,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Send,
@@ -73,6 +74,7 @@ import {
 import {
   addDaysToIsoDate,
   CloudSyncConfig,
+  CONDUCTOR_LIVE_LOCATIONS_SQL,
   DAYS_OF_WEEK,
   dayOfWeekFromDate,
   getEnvCloudConfig,
@@ -232,6 +234,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [resetPinValue, setResetPinValue] = useState<string>('');
   const [showSecureRpcSql, setShowSecureRpcSql] = useState<boolean>(false);
   const [copiedSecureSql, setCopiedSecureSql] = useState<boolean>(false);
+  const [showLiveLocationsSql, setShowLiveLocationsSql] =
+    useState<boolean>(false);
+  const [copiedLiveLocationsSql, setCopiedLiveLocationsSql] =
+    useState<boolean>(false);
   const [showStalledAlerts, setShowStalledAlerts] = useState<boolean>(false);
 
   // Estados para Programa Semanal (asignación por fecha + día + múltiples encargados)
@@ -3746,6 +3752,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     >
                       <Copy className="w-3.5 h-3.5" />
                       {copiedSecureSql ? '¡SQL copiado!' : 'Copiar SQL de RPC segura'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setShowLiveLocationsSql((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-left text-xs font-extrabold text-violet-900 hover:text-violet-700 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Radio className="w-4 h-4 text-violet-700" />
+                    Ubicación en Vivo de Conductores (Tabla <code>conductor_live_locations</code>)
+                  </span>
+                  {showLiveLocationsSql ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+                {showLiveLocationsSql && (
+                  <div className="space-y-2">
+                    <p className="text-[11px] text-slate-600">
+                      Ejecuta este script en el SQL Editor de Supabase para habilitar la ubicación en vivo de los conductores en el Mapa General y en los enlaces de publicadores.
+                    </p>
+                    <pre className="p-2.5 rounded-xl bg-slate-900 text-slate-100 text-[10px] font-mono max-h-44 overflow-auto">
+                      {CONDUCTOR_LIVE_LOCATIONS_SQL}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await copyTextToClipboard(CONDUCTOR_LIVE_LOCATIONS_SQL);
+                        setCopiedLiveLocationsSql(true);
+                        setTimeout(() => setCopiedLiveLocationsSql(false), 2500);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-900 border border-violet-200 font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedLiveLocationsSql
+                        ? '¡SQL copiado!'
+                        : 'Copiar SQL de ubicaciones en vivo'}
                     </button>
                   </div>
                 )}

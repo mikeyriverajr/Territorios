@@ -14,12 +14,14 @@ import {
   MapPin,
   Move,
   Navigation,
+  Radio,
   RotateCcw,
   Route,
   X,
 } from 'lucide-react';
 import {
   Block,
+  ConductorLiveLocation,
   HousePoint,
   HousePointStatus,
   LatLngTuple,
@@ -45,9 +47,14 @@ import {
 import { HelpCenterModal } from './HelpCenterModal';
 import { TerriMapLogo } from './TerriMapLogo';
 import { useLiveGps } from '../hooks/useLiveGps';
+import { useActiveConductorLocations } from '../hooks/useActiveConductorLocations';
+import { getLocationFreshness } from '../services/liveLocationService';
 import {
+  ConductorMarkerEntry,
   GpsLayerHandle,
+  removeConductorLocationsFromMap,
   removeGpsMarkerFromMap,
+  syncConductorLocationsOnMap,
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
 import { SyncStatusPill } from './SyncStatusPill';
@@ -229,6 +236,30 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const gpsLayerRef = useRef<GpsLayerHandle | null>(null);
+  const conductorMarkersRef = useRef<Map<string, ConductorMarkerEntry>>(
+    new Map()
+  );
+  const [selectedConductorId, setSelectedConductorId] = useState<string | null>(
+    null
+  );
+
+  const assignedTerritoryIds = useMemo(
+    () => assignedTerritories.map((t) => t.id),
+    [assignedTerritories]
+  );
+
+  const { locations: activeConductors } = useActiveConductorLocations({
+    enabled: Boolean(slot?.id || assignedTerritoryIds.length > 0),
+    slotId: slot?.id ?? null,
+    territoryIds: assignedTerritoryIds,
+  });
+
+  const selectedConductor = useMemo(
+    () =>
+      activeConductors.find((c) => c.conductorId === selectedConductorId) ||
+      null,
+    [activeConductors, selectedConductorId]
+  );
   const blocksRef = useRef(blocks);
   blocksRef.current = blocks;
   const activeTerritoryRef = useRef(activeTerritory);
@@ -379,6 +410,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
     return () => {
       removeGpsMarkerFromMap(map, gpsLayerRef);
+      removeConductorLocationsFromMap(map, conductorMarkersRef);
       map.remove();
       mapRef.current = null;
     };
@@ -580,6 +612,20 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       userAccuracy
     );
   }, [userGps, userHeading, userAccuracy]);
+
+  // Marcadores en vivo del conductor o conductores asignados
+  useEffect(() => {
+    syncConductorLocationsOnMap(
+      mapRef.current,
+      conductorMarkersRef,
+      activeConductors,
+      (loc: ConductorLiveLocation) => {
+        setSelectedPointId(null);
+        setSelectedConductorId(loc.conductorId);
+        mapRef.current?.setView([loc.lat, loc.lng], 17, { animate: true });
+      }
+    );
+  }, [activeConductors]);
 
   const handleUseMyCurrentGps = () => {
     if (!activeTerritory) return;
@@ -964,6 +1010,104 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
             <span>Mi GPS</span>
           </button>
         </div>
+
+        {/* Botón rápido para saltar al conductor en vivo */}
+        {activeConductors.length > 0 && (
+          <div className="absolute top-14 right-3 z-[1000] pointer-events-none">
+            <button
+              type="button"
+              onClick={() => {
+                const target =
+                  selectedConductor || activeConductors[0];
+                if (!target) return;
+                setSelectedPointId(null);
+                setSelectedConductorId(target.conductorId);
+                mapRef.current?.setView([target.lat, target.lng], 17, {
+                  animate: true,
+                });
+              }}
+              className="pointer-events-auto py-1.5 px-3 rounded-xl bg-violet-700 hover:bg-violet-800 text-white font-extrabold text-xs shadow-xl border-2 border-white flex items-center gap-1.5 cursor-pointer"
+              title="Ver ubicación en vivo del conductor"
+            >
+              <Radio className="w-3.5 h-3.5 animate-pulse text-emerald-300 shrink-0" />
+              <span>
+                {activeConductors.length === 1
+                  ? 'Conductor en vivo'
+                  : `Conductores (${activeConductors.length})`}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Tarjeta flotante del conductor seleccionado */}
+        {selectedConductor && !selectedPoint && (
+          <div className="absolute bottom-16 left-3 right-3 sm:left-auto sm:right-3 sm:w-84 z-[1001] bg-white rounded-2xl shadow-2xl border-2 border-violet-600 p-4 space-y-2.5">
+            {(() => {
+              const freshness = getLocationFreshness(
+                selectedConductor.updatedAt
+              );
+              return (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span
+                        className={`inline-block text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                          freshness.status === 'live'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : freshness.status === 'recent'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {freshness.label}
+                      </span>
+                      <div className="font-black text-base text-slate-900 mt-1 truncate">
+                        {selectedConductor.conductorName}
+                      </div>
+                      {userGps && (
+                        <div className="text-xs font-extrabold text-violet-700 mt-0.5">
+                          📍 A{' '}
+                          {formatDistanceLabel(
+                            getDistanceMeters(userGps, [
+                              selectedConductor.lat,
+                              selectedConductor.lng,
+                            ])
+                          )}
+                        </div>
+                      )}
+                      {selectedConductor.territoryName && (
+                        <div className="text-[11px] font-semibold text-slate-600">
+                          {selectedConductor.territoryName}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedConductorId(null)}
+                      className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                  <a
+                    href={getGoogleMapsNavigationUrl(
+                      selectedConductor.lat,
+                      selectedConductor.lng,
+                      isRuralTerritory ? 'driving' : 'walking'
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2.5 px-3 bg-violet-700 hover:bg-violet-800 text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-1.5"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>Cómo llegar hasta el conductor</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </>
+              );
+            })()}
+          </div>
+        )}
 
         {/* Detalle flotante si tocó un pin existente en el mapa */}
         {selectedPoint && (

@@ -15,6 +15,7 @@ import {
   Move,
   Navigation,
   Plus,
+  Radio,
   RotateCcw,
   Route,
   Share2,
@@ -25,6 +26,7 @@ import {
 import {
   Block,
   BlockStatus,
+  ConductorLiveLocation,
   HousePoint,
   HousePointCategory,
   HousePointStatus,
@@ -51,9 +53,15 @@ import {
   openWhatsAppShare,
 } from '../services/notificationHelper';
 import { useLiveGps } from '../hooks/useLiveGps';
+import { useConductorLocationBroadcast } from '../hooks/useConductorLocationBroadcast';
+import { useActiveConductorLocations } from '../hooks/useActiveConductorLocations';
+import { getLocationFreshness } from '../services/liveLocationService';
 import {
+  ConductorMarkerEntry,
   GpsLayerHandle,
+  removeConductorLocationsFromMap,
   removeGpsMarkerFromMap,
+  syncConductorLocationsOnMap,
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
 import { OfflineDownloadButton } from './OfflineDownloadButton';
@@ -64,6 +72,7 @@ interface FieldMapViewProps {
   housePoints: HousePoint[];
   activeTerritoryId: string;
   activeSlot: ScheduleSlot | null;
+  currentConductor?: { id: string; name: string } | null;
   canSwitchAllTerritories?: boolean;
   allowedTerritoryIds?: string[];
   onSelectTerritory: (territoryId: string) => void;
@@ -139,6 +148,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   housePoints,
   activeTerritoryId,
   activeSlot,
+  currentConductor = null,
   canSwitchAllTerritories = false,
   allowedTerritoryIds,
   onSelectTerritory,
@@ -288,6 +298,9 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   } = useLiveGps({ autoStart: true });
   const [gpsStatusText, setGpsStatusText] = useState<string>('');
   const [copiedPubLink, setCopiedPubLink] = useState<boolean>(false);
+  const [isSharingLocation, setIsSharingLocation] = useState<boolean>(true);
+  const [selectedCoConductor, setSelectedCoConductor] =
+    useState<ConductorLiveLocation | null>(null);
 
   const [newPointDraft, setNewPointDraft] = useState<{
     lat: number;
@@ -307,6 +320,29 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   const currentTileStyleRef = useRef<'calles' | 'satelite' | null>(null);
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
   const gpsLayerRef = useRef<GpsLayerHandle | null>(null);
+  const coConductorMarkersRef = useRef<Map<string, ConductorMarkerEntry>>(
+    new Map()
+  );
+
+  const { isBroadcasting, unavailable: liveLocationUnavailable } =
+    useConductorLocationBroadcast({
+      enabled: Boolean(currentConductor && isSharingLocation),
+      conductorId: currentConductor?.id ?? null,
+      conductorName: currentConductor?.name ?? null,
+      coords: userGps,
+      accuracy: userAccuracy,
+      heading: userHeading,
+      slotId: activeSlot?.id ?? null,
+      territoryId: activeTerritory?.id ?? null,
+      territoryName: activeTerritory?.name ?? null,
+    });
+
+  const { locations: coConductors } = useActiveConductorLocations({
+    enabled: Boolean(currentConductor),
+    slotId: activeSlot?.id ?? null,
+    territoryIds: activeTerritory ? [activeTerritory.id] : [],
+    excludeConductorId: currentConductor?.id ?? null,
+  });
 
   const hasActiveTerritory = Boolean(activeTerritory);
 
@@ -377,6 +413,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       removeGpsMarkerFromMap(map, gpsLayerRef);
+      removeConductorLocationsFromMap(map, coConductorMarkersRef);
       map.remove();
       mapInstanceRef.current = null;
       tileLayerRef.current = null;
@@ -724,6 +761,21 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       userAccuracy
     );
   }, [userGps, userHeading, userAccuracy, hasActiveTerritory]);
+
+  // Marcadores de otros co-conductores activos en la misma salida/territorio
+  useEffect(() => {
+    syncConductorLocationsOnMap(
+      mapInstanceRef.current,
+      coConductorMarkersRef,
+      coConductors,
+      (loc) => {
+        setSelectedCoConductor(loc);
+        mapInstanceRef.current?.setView([loc.lat, loc.lng], 17, {
+          animate: true,
+        });
+      }
+    );
+  }, [coConductors, hasActiveTerritory]);
 
   const handleLocateMeGps = (
     openAddDialogAfter = false,
@@ -1777,6 +1829,36 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {currentConductor && !liveLocationUnavailable && (
+              <button
+                type="button"
+                onClick={() => setIsSharingLocation((prev) => !prev)}
+                title={
+                  isSharingLocation
+                    ? 'Tu ubicación se comparte automáticamente con tu grupo y el Siervo de Territorios. Toca para pausar.'
+                    : 'Ubicación pausada. Toca para reanudar.'
+                }
+                className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-extrabold text-xs cursor-pointer border transition ${
+                  isSharingLocation
+                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    isSharingLocation
+                      ? isBroadcasting
+                        ? 'bg-emerald-500 animate-pulse'
+                        : 'bg-amber-500 animate-pulse'
+                      : 'bg-slate-400'
+                  }`}
+                />
+                <span className="hidden sm:inline">
+                  {isSharingLocation ? 'En vivo' : 'Pausada'}
+                </span>
+                <Radio className="w-3.5 h-3.5 sm:hidden shrink-0" />
+              </button>
+            )}
             <OfflineDownloadButton
               territories={[activeTerritory]}
               variant="compact"
@@ -1962,6 +2044,71 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
               </button>
             )}
           </div>
+
+          {/* Tarjeta compacta al tocar un co-conductor en el mapa */}
+          {selectedCoConductor && !selectedPoint && (
+            <div className="absolute bottom-16 left-3 right-3 sm:left-auto sm:right-4 sm:w-80 z-[1001] bg-white rounded-2xl shadow-2xl border-2 border-violet-600 p-3.5 space-y-2">
+              {(() => {
+                const freshness = getLocationFreshness(
+                  selectedCoConductor.updatedAt
+                );
+                return (
+                  <>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span
+                          className={`inline-block text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                            freshness.status === 'live'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : freshness.status === 'recent'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {freshness.label}
+                        </span>
+                        <div className="font-black text-sm text-slate-900 mt-1 truncate">
+                          {selectedCoConductor.conductorName}
+                        </div>
+                        {userGps && (
+                          <div className="text-[11px] font-bold text-violet-700">
+                            📍 A{' '}
+                            {formatDistanceLabel(
+                              getDistanceMeters(userGps, [
+                                selectedCoConductor.lat,
+                                selectedCoConductor.lng,
+                              ])
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCoConductor(null)}
+                        className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <a
+                      href={getGoogleMapsNavigationUrl(
+                        selectedCoConductor.lat,
+                        selectedCoConductor.lng,
+                        isRuralTerritory ? 'driving' : 'walking'
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-2 px-3 rounded-xl bg-violet-700 hover:bg-violet-800 text-white font-extrabold text-xs flex items-center justify-center gap-1.5"
+                    >
+                      <Navigation className="w-3.5 h-3.5" />
+                      <span>Cómo llegar</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Tarjeta flotante al tocar un pin en el mapa */}
           {selectedPoint && (

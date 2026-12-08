@@ -76,6 +76,55 @@ create policy "Allow anon update congregation_state"
   to anon, authenticated
   using (true)
   with check (true);
+
+create table if not exists public.conductor_live_locations (
+  id text primary key,
+  congregation_id text not null,
+  conductor_id text not null,
+  conductor_name text not null,
+  lat double precision not null,
+  lng double precision not null,
+  accuracy double precision,
+  heading double precision,
+  slot_id text,
+  territory_id text,
+  territory_name text,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_conductor_live_locations_cong_updated
+  on public.conductor_live_locations (congregation_id, updated_at desc);
+
+alter table public.conductor_live_locations enable row level security;
+
+drop policy if exists "Allow anon read conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon read conductor_live_locations"
+  on public.conductor_live_locations
+  for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists "Allow anon insert conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon insert conductor_live_locations"
+  on public.conductor_live_locations
+  for insert
+  to anon, authenticated
+  with check (true);
+
+drop policy if exists "Allow anon update conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon update conductor_live_locations"
+  on public.conductor_live_locations
+  for update
+  to anon, authenticated
+  using (true)
+  with check (true);
+
+drop policy if exists "Allow anon delete conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon delete conductor_live_locations"
+  on public.conductor_live_locations
+  for delete
+  to anon, authenticated
+  using (true);
 ```
 
 ### Paso C: Obtener URL y Anon Key
@@ -147,7 +196,8 @@ npm start
 El archivo `server.mjs`:
 - Sirve todos los archivos estáticos de `dist/` escuchando en `0.0.0.0:5173` (accesible desde celulares en la misma red Wi-Fi).
 - Expone el endpoint `/api/cloud-state` (`GET` y `POST`) que guarda el JSON completo en el archivo `.cloud-db.json` en la raíz del proyecto.
-- Durante desarrollo (`npm run dev`), `vite.config.ts` provee exactamente el mismo endpoint `/api/cloud-state` integrado.
+- Expone `/api/live-locations` (`GET`, `POST` y `DELETE`) en memoria con expiración automática a los 15 minutos para mostrar la ubicación en vivo de los conductores.
+- Durante desarrollo (`npm run dev`), `vite.config.ts` provee exactamente los mismos endpoints `/api/cloud-state` y `/api/live-locations` integrados.
 
 ---
 

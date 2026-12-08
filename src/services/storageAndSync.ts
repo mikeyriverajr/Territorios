@@ -1796,6 +1796,55 @@ export function saveCloudConfig(cfg: CloudSyncConfig): void {
   );
 }
 
+export const CONDUCTOR_LIVE_LOCATIONS_SQL = `create table if not exists public.conductor_live_locations (
+  id text primary key,
+  congregation_id text not null,
+  conductor_id text not null,
+  conductor_name text not null,
+  lat double precision not null,
+  lng double precision not null,
+  accuracy double precision,
+  heading double precision,
+  slot_id text,
+  territory_id text,
+  territory_name text,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_conductor_live_locations_cong_updated
+  on public.conductor_live_locations (congregation_id, updated_at desc);
+
+alter table public.conductor_live_locations enable row level security;
+
+drop policy if exists "Allow anon read conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon read conductor_live_locations"
+  on public.conductor_live_locations
+  for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists "Allow anon insert conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon insert conductor_live_locations"
+  on public.conductor_live_locations
+  for insert
+  to anon, authenticated
+  with check (true);
+
+drop policy if exists "Allow anon update conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon update conductor_live_locations"
+  on public.conductor_live_locations
+  for update
+  to anon, authenticated
+  using (true)
+  with check (true);
+
+drop policy if exists "Allow anon delete conductor_live_locations" on public.conductor_live_locations;
+create policy "Allow anon delete conductor_live_locations"
+  on public.conductor_live_locations
+  for delete
+  to anon, authenticated
+  using (true);`;
+
 export const CONGREGATION_STATE_SQL = `create table if not exists public.congregation_state (
   id text primary key,
   payload jsonb not null,
@@ -1824,7 +1873,9 @@ create policy "Allow anon update congregation_state"
   for update
   to anon, authenticated
   using (true)
-  with check (true);`;
+  with check (true);
+
+${CONDUCTOR_LIVE_LOCATIONS_SQL}`;
 
 export interface SupabaseConnectResult {
   status: 'loaded' | 'empty' | 'missing_table' | 'error';

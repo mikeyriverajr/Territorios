@@ -167,6 +167,21 @@ export interface MeetingLocation {
   updatedAt?: string;
 }
 
+export interface ConductorLiveLocation {
+  id: string;                // "${congregationId}:${conductorId}"
+  congregationId: string;
+  conductorId: string;
+  conductorName: string;
+  lat: number;
+  lng: number;
+  accuracy?: number | null;
+  heading?: number | null;
+  slotId?: string | null;
+  territoryId?: string | null;
+  territoryName?: string | null;
+  updatedAt: string;         // ISO timestamp
+}
+
 export interface AppDatabase {
   isConfigured?: boolean;
   congregationName: string;
