@@ -12,6 +12,8 @@ import {
   Home,
   Layers,
   MapPin,
+  Maximize2,
+  Minimize2,
   Move,
   Navigation,
   Plus,
@@ -256,6 +258,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   );
 
   const [mapStyle, setMapStyle] = useState<'calles' | 'satelite'>('satelite');
+  const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
   const [showInitialBriefing, setShowInitialBriefing] = useState<boolean>(true);
   const [showReturnConfirmModal, setShowReturnConfirmModal] =
     useState<boolean>(false);
@@ -423,13 +426,45 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   }, [hasActiveTerritory]);
 
   useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTerritoryId]);
+
+  useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
     });
     return () => cancelAnimationFrame(rafId);
-  }, [showInitialBriefing]);
+  }, [showInitialBriefing, isMapFullscreen]);
+
+  useEffect(() => {
+    if (!isMapFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !newPointDraft &&
+        !editingPointDraft &&
+        !showInitialBriefing &&
+        !showReturnConfirmModal
+      ) {
+        setIsMapFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [
+    isMapFullscreen,
+    newPointDraft,
+    editingPointDraft,
+    showInitialBriefing,
+    showReturnConfirmModal,
+  ]);
 
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -1524,7 +1559,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
             <div>
               <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
-                Número de puerta o dirección:
+                Descripción de la casa:
               </label>
               <input
                 type="text"
@@ -1536,7 +1571,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                     houseNumber: e.target.value,
                   })
                 }
-                placeholder="Ej. N° 432..."
+                placeholder="Ej. Portón blanco, reja negra, casa amarilla..."
                 className="w-full px-3.5 py-3 rounded-xl border-2 border-slate-300 focus:border-blue-600 focus:outline-none text-base font-semibold"
               />
             </div>
@@ -1722,7 +1757,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
             <div>
               <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
-                Dirección / Descripción:
+                Descripción de la casa:
               </label>
               <input
                 type="text"
@@ -1780,7 +1815,13 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       )}
 
       {/* COLUMNA IZQUIERDA: MAPA INTERACTIVO */}
-      <div className="relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col">
+      <div
+        className={
+          isMapFullscreen
+            ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900 flex flex-col'
+            : 'relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col'
+        }
+      >
         {/* Encabezado limpio en una sola fila */}
         <div className="bg-white border-b border-slate-200 px-3 py-2 flex items-center justify-between gap-2 z-10">
           <div className="flex items-center gap-2 min-w-0">
@@ -2007,16 +2048,50 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() =>
-                setMapStyle(mapStyle === 'calles' ? 'satelite' : 'calles')
-              }
-              className="pointer-events-auto shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white font-bold text-xs shadow-lg border border-white/20 cursor-pointer"
-            >
-              <Layers className="w-3.5 h-3.5 text-amber-300" />
-              <span>{mapStyle === 'calles' ? '🛰️ Satélite' : '🗺️ Calles'}</span>
-            </button>
+            <div className="pointer-events-auto shrink-0 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setMapStyle(mapStyle === 'calles' ? 'satelite' : 'calles')
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white font-bold text-xs shadow-lg border border-white/20 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                <span>{mapStyle === 'calles' ? '🛰️ Satélite' : '🗺️ Calles'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsMapFullscreen((v) => !v)}
+                title={
+                  isMapFullscreen
+                    ? 'Salir de pantalla completa'
+                    : 'Ver mapa en pantalla completa'
+                }
+                aria-label={
+                  isMapFullscreen
+                    ? 'Salir de pantalla completa'
+                    : 'Ver mapa en pantalla completa'
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-extrabold text-xs shadow-lg border cursor-pointer transition ${
+                  isMapFullscreen
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                    : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/20'
+                }`}
+              >
+                {isMapFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Salir</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span className="hidden sm:inline">Pantalla completa</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Fila flotante inferior dentro del mapa: GPS */}

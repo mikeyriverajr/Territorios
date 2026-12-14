@@ -223,6 +223,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     'programa' | 'notificaciones' | 'nube_s13' | 'editor' | 'ajustes' | 'ayuda'
   >('programa');
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTab]);
+
   // Estados para Conductores
   const [newConductorName, setNewConductorName] = useState<string>('');
   const [newConductorPin, setNewConductorPin] = useState<string>('');

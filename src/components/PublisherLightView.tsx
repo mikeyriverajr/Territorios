@@ -12,6 +12,8 @@ import {
   Home,
   Layers,
   MapPin,
+  Maximize2,
+  Minimize2,
   Move,
   Navigation,
   Radio,
@@ -131,6 +133,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
 
   // Vista satelital por defecto
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
+  const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
 
   const activeTerritory = useMemo(
     () =>
@@ -345,6 +348,10 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   };
 
   useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTerritoryId]);
+
+  useEffect(() => {
     setIsSelectingRuralRoute(false);
     setSelectedRuralRouteIds([]);
     setRuralRouteLimitNotice(false);
@@ -408,13 +415,58 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     tileLayerRef.current = tile;
     layerGroupRef.current = group;
 
+    const containerEl = mapContainerRef.current;
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            map.invalidateSize();
+          })
+        : null;
+    resizeObserver?.observe(containerEl);
+
+    const rafId = requestAnimationFrame(() => {
+      map.invalidateSize();
+    });
+
     return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
       removeGpsMarkerFromMap(map, gpsLayerRef);
       removeConductorLocationsFromMap(map, conductorMarkersRef);
       map.remove();
       mapRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const rafId = requestAnimationFrame(() => {
+      map.invalidateSize();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isMapFullscreen]);
+
+  useEffect(() => {
+    if (!isMapFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !formDraft &&
+        !editingPointDraft &&
+        !isHelpOpen
+      ) {
+        setIsMapFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMapFullscreen, formDraft, editingPointDraft, isHelpOpen]);
 
   // Alternar entre Satélite y Calles
   useEffect(() => {
@@ -933,9 +985,15 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
       )}
 
       {/* 1. MAPA SATELITAL GRANDE (70vh) — TOCAR EL MAPA ES LA PRIORIDAD */}
-      <div className="relative w-full h-[68vh] sm:h-[72vh] bg-slate-900">
+      <div
+        className={
+          isMapFullscreen
+            ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900'
+            : 'relative w-full h-[68vh] sm:h-[72vh] bg-slate-900'
+        }
+      >
         {/* Cinta superior flotante indicando que tocar el mapa anota directamente */}
-        <div className="absolute top-2.5 left-12 right-3 z-[1000] pointer-events-none flex justify-between items-center">
+        <div className="absolute top-2.5 left-12 right-3 z-[1000] pointer-events-none flex justify-between items-center gap-2">
           {movingPointId ? (
             <div className="pointer-events-auto bg-amber-500 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-black shadow-lg border-2 border-white flex items-center gap-2 flex-wrap">
               <Move className="w-3.5 h-3.5 shrink-0" />
@@ -959,24 +1017,78 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
               </button>
             </div>
           ) : isSelectingRuralRoute ? (
-            <div className="bg-indigo-700/95 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-white/25 flex items-center gap-1.5">
+            <div className="bg-indigo-700/95 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-white/25 flex items-center gap-1.5 min-w-0">
               <Route className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <span>
+              <span className="truncate">
                 Toca pines o casas para armar ruta (
                 {selectedRuralRouteIds.length}/9)
               </span>
             </div>
           ) : (
-            <div className="bg-slate-900/85 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-slate-700 flex items-center gap-1.5">
+            <div className="bg-slate-900/85 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border border-slate-700 flex items-center gap-1.5 min-w-0">
               <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>
+              <span className="truncate">
                 {isRuralTerritory
                   ? 'Toque en el mapa para marcar una nueva casa rural'
                   : 'Toque directamente sobre la casa en el mapa para anotar "No en casa"'}
               </span>
             </div>
           )}
+
+          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+            {isMapFullscreen && (
+              <button
+                type="button"
+                onClick={() =>
+                  setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white font-bold text-xs shadow-lg border border-white/20 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsMapFullscreen((v) => !v)}
+              title={
+                isMapFullscreen
+                  ? 'Salir de pantalla completa'
+                  : 'Ver mapa en pantalla completa'
+              }
+              aria-label={
+                isMapFullscreen
+                  ? 'Salir de pantalla completa'
+                  : 'Ver mapa en pantalla completa'
+              }
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-extrabold text-xs shadow-lg border cursor-pointer transition ${
+                isMapFullscreen
+                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                  : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/20'
+              }`}
+            >
+              {isMapFullscreen ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Salir</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="hidden sm:inline">Pantalla completa</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
+
+        {isMapFullscreen && savedToast && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-[1002] bg-emerald-600 text-white px-4 py-2 rounded-xl font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-xl border border-white/30 max-w-[90vw]">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span className="truncate">{savedToast}</span>
+          </div>
+        )}
 
         <div ref={mapContainerRef} className="w-full h-full z-0" />
 
@@ -1903,7 +2015,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
                 onChange={(e) =>
                   setFormDraft({ ...formDraft, description: e.target.value })
                 }
-                placeholder="Ej. Portón blanco, reja negra, N° 432..."
+                placeholder="Ej. Portón blanco, reja negra, casa amarilla..."
                 className="w-full px-3.5 py-3 rounded-xl border-2 border-slate-300 focus:border-amber-600 focus:outline-none font-bold text-base"
               />
             </div>

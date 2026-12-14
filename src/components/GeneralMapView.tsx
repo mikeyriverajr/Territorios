@@ -7,6 +7,7 @@ import {
   Flame,
   Layers,
   Maximize2,
+  Minimize2,
   MapPin,
   Navigation,
   Palette,
@@ -88,6 +89,7 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
   onBack,
 }) => {
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
+  const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
   const [colorMode, setColorMode] = useState<'territory' | 'health'>(
     'territory'
   );
@@ -287,6 +289,31 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       layerGroupRef.current = null;
     };
   }, [hasMapPolygons]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const rafId = requestAnimationFrame(() => {
+      map.invalidateSize();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isMapFullscreen]);
+
+  useEffect(() => {
+    if (!isMapFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMapFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMapFullscreen]);
 
   // Alternar capa Satélite / Calles sin parpadeo inicial
   useEffect(() => {
@@ -609,7 +636,13 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
       )}
 
       {/* Contenedor del mapa */}
-      <div className="relative flex-1 min-h-0 w-full">
+      <div
+        className={
+          isMapFullscreen
+            ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900'
+            : 'relative flex-1 min-h-0 w-full'
+        }
+      >
         {sortedTerritories.filter((t) => t.polygon.length >= 3).length === 0 ? (
           <div className="h-full flex items-center justify-center p-6">
             <div className="bg-white rounded-2xl border-2 border-slate-200 p-6 max-w-md text-center space-y-3 shadow-sm">
@@ -634,9 +667,84 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
           <div ref={mapContainerRef} className="w-full h-full z-0 bg-slate-900" />
         )}
 
+        {/* Controles flotantes arriba a la derecha: capas en pantalla completa + botón Pantalla completa */}
+        <div className="absolute top-3 right-3 z-[1000] flex items-center gap-1.5">
+          {isMapFullscreen && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setColorMode(colorMode === 'territory' ? 'health' : 'territory')
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold text-xs shadow-lg border cursor-pointer ${
+                  colorMode === 'territory'
+                    ? 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/20'
+                    : 'bg-orange-500 hover:bg-orange-400 text-white border-white'
+                }`}
+                title="Alternar entre Colores por territorio y Antigüedad"
+              >
+                {colorMode === 'territory' ? (
+                  <>
+                    <Palette className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Colores</span>
+                  </>
+                ) : (
+                  <>
+                    <Flame className="w-3.5 h-3.5 text-white" />
+                    <span>Antigüedad</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white font-bold text-xs shadow-lg border border-white/20 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setIsMapFullscreen((v) => !v)}
+            title={
+              isMapFullscreen
+                ? 'Salir de pantalla completa'
+                : 'Ver mapa en pantalla completa'
+            }
+            aria-label={
+              isMapFullscreen
+                ? 'Salir de pantalla completa'
+                : 'Ver mapa en pantalla completa'
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-extrabold text-xs shadow-lg border cursor-pointer transition ${
+              isMapFullscreen
+                ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/20'
+            }`}
+          >
+            {isMapFullscreen ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Salir</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span className="hidden sm:inline">Pantalla completa</span>
+              </>
+            )}
+          </button>
+        </div>
+
         {/* Leyenda de Antigüedad cuando está activo el mapa de cobertura */}
         {colorMode === 'health' && (
-          <div className="absolute top-3 right-3 z-[1000] bg-slate-900/90 backdrop-blur-xs text-white rounded-2xl p-2.5 border border-white/15 shadow-xl text-[11px] space-y-1">
+          <div className="absolute top-14 right-3 z-[1000] bg-slate-900/90 backdrop-blur-xs text-white rounded-2xl p-2.5 border border-white/15 shadow-xl text-[11px] space-y-1">
             <div className="font-black uppercase tracking-wider text-amber-300 text-[10px]">
               Estado de cobertura
             </div>

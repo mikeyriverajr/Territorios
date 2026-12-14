@@ -148,6 +148,32 @@ function isPublisherLinkUrl(): boolean {
   );
 }
 
+function dbMatchesPublisherLink(
+  database: AppDatabase,
+  slotId: string | null,
+  territoryId: string | null
+): boolean {
+  if (!database.isConfigured) return false;
+  if (slotId) {
+    const slot = (database.schedule || []).find((s) => s.id === slotId);
+    if (
+      slot &&
+      Array.isArray(slot.territoryIds) &&
+      slot.territoryIds.some((tid) =>
+        database.territories.some((t) => t.id === tid)
+      )
+    ) {
+      return true;
+    }
+  }
+  if (territoryId) {
+    if (database.territories.some((t) => t.id === territoryId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const App: React.FC = () => {
   const [authRole, setAuthRole] = useState<
     'admin' | 'conductor' | 'publisher_link' | null
@@ -184,14 +210,23 @@ export const App: React.FC = () => {
   const [initialCloudCheckDone, setInitialCloudCheckDone] = useState<boolean>(
     () =>
       isPublisherLinkUrl()
-        ? Boolean(loadPublisherCache().isConfigured)
+        ? dbMatchesPublisherLink(
+            loadPublisherCache(),
+            publisherSlotId,
+            publisherTerritoryId
+          )
         : Boolean(loadDatabase().isConfigured)
   );
+  const [publisherFetchFailed, setPublisherFetchFailed] = useState<boolean>(false);
   const [isWizardOpen, setIsWizardOpen] = useState<boolean>(false);
   const [helpModalCategory, setHelpModalCategory] =
     useState<HelpCategoryId | null>(null);
   const [isWeeklyScheduleOpen, setIsWeeklyScheduleOpen] =
     useState<boolean>(false);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [authRole, isGeneralMapOpen, mapOpenForTerritoryId, isWizardOpen]);
 
   // Sincronización periódica con la nube (alcance restringido para publicadores, fusión segura para admin/conductores)
   useEffect(() => {
@@ -205,9 +240,19 @@ export const App: React.FC = () => {
             publisherSlotId,
             publisherTerritoryId
           );
-          if (!active || !scopedDb || !scopedDb.isConfigured) return;
+          if (!active) return;
+          if (!scopedDb || !scopedDb.isConfigured) {
+            setPublisherFetchFailed(true);
+            return;
+          }
+          setPublisherFetchFailed(false);
           setDb((prev) => {
-            if (!prev.isConfigured) return scopedDb;
+            if (
+              !prev.isConfigured ||
+              !dbMatchesPublisherLink(prev, publisherSlotId, publisherTerritoryId)
+            ) {
+              return scopedDb;
+            }
             if (isCloudNewerThanLocal(scopedDb.lastUpdated, prev.lastUpdated)) {
               return mergeDatabases(prev, scopedDb);
             }
@@ -820,7 +865,13 @@ export const App: React.FC = () => {
   }
 
   // PROTECCIÓN PARA LINKS DE PUBLICADOR (?grupo=...): Nunca enviar a un publicador al Asistente Admin si está offline
-  if (authRole === 'publisher_link' && !db.isConfigured && !isWizardOpen) {
+  if (
+    authRole === 'publisher_link' &&
+    !isWizardOpen &&
+    (!db.isConfigured ||
+      (publisherFetchFailed &&
+        !dbMatchesPublisherLink(db, publisherSlotId, publisherTerritoryId)))
+  ) {
     return (
       <div className="min-h-screen bg-slate-900 text-white flex items-center justify-center p-4">
         <div className="bg-slate-800 border border-slate-700 rounded-3xl p-6 sm:p-8 max-w-md w-full text-center space-y-4 shadow-2xl">
@@ -843,7 +894,10 @@ export const App: React.FC = () => {
                 publisherTerritoryId
               );
               if (scopedDb && scopedDb.isConfigured) {
+                setPublisherFetchFailed(false);
                 setDb(scopedDb);
+              } else {
+                setPublisherFetchFailed(true);
               }
               setInitialCloudCheckDone(true);
             }}
@@ -974,18 +1028,41 @@ export const App: React.FC = () => {
               ? 'El encargado todavía no asignó un territorio para esta salida. Pide el enlace actualizado al conductor del grupo.'
               : 'La salida o territorio de este enlace ya fue completado, eliminado o el link está incompleto. Solicita un enlace nuevo al conductor.'}
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              window.history.replaceState({}, '', window.location.pathname);
-              setPublisherSlotId(null);
-              setPublisherTerritoryId(null);
-              setAuthRole(null);
-            }}
-            className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-black text-sm rounded-xl cursor-pointer transition"
-          >
-            Ir al Inicio
-          </button>
+          <div className="space-y-2.5 pt-1">
+            <button
+              type="button"
+              onClick={async () => {
+                setInitialCloudCheckDone(false);
+                const scopedDb = await fetchPublisherScopedDatabase(
+                  publisherSlotId,
+                  publisherTerritoryId
+                );
+                if (scopedDb && scopedDb.isConfigured) {
+                  setPublisherFetchFailed(false);
+                  setDb(scopedDb);
+                } else {
+                  setPublisherFetchFailed(true);
+                }
+                setInitialCloudCheckDone(true);
+              }}
+              className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-black text-sm rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer transition"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Reintentar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                window.history.replaceState({}, '', window.location.pathname);
+                setPublisherSlotId(null);
+                setPublisherTerritoryId(null);
+                setAuthRole(null);
+              }}
+              className="w-full py-3.5 bg-slate-700 hover:bg-slate-600 text-white font-black text-sm rounded-xl cursor-pointer transition"
+            >
+              Ir al Inicio
+            </button>
+          </div>
         </div>
       </div>
     );

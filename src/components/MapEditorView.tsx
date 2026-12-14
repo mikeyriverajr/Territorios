@@ -9,6 +9,7 @@ import {
   Magnet,
   MapPin,
   Maximize2,
+  Minimize2,
   PenTool,
   Plus,
   Redo2,
@@ -138,6 +139,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   );
 
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
+  const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
   const [mode, setMode] = useState<EditorMode>('edit_territory');
   const [isPlacingPoints, setIsPlacingPoints] = useState<boolean>(false);
   const [vertexTool, setVertexTool] = useState<VertexTool>('mover_esquinas');
@@ -145,18 +147,29 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   const [showHousePoints, setShowHousePoints] = useState<boolean>(false);
 
   const [territoryFilterQuery, setTerritoryFilterQuery] = useState<string>('');
-  const [selectedTerritoryId, setSelectedTerritoryId] = useState<string>(
-    () => sortedTerritories[0]?.id || ''
-  );
+  const [selectedTerritoryId, setSelectedTerritoryId] = useState<string>(() => {
+    if (
+      focusRequest?.territoryId &&
+      sortedTerritories.some((t) => t.id === focusRequest.territoryId)
+    ) {
+      return focusRequest.territoryId;
+    }
+    return sortedTerritories[0]?.id || '';
+  });
   const [selectedBlockId, setSelectedBlockId] = useState<string>(() => {
-    const firstTerrId = sortedTerritories[0]?.id;
-    if (!firstTerrId) return '';
+    const initialTerrId =
+      focusRequest?.territoryId &&
+      sortedTerritories.some((t) => t.id === focusRequest.territoryId)
+        ? focusRequest.territoryId
+        : sortedTerritories[0]?.id;
+    if (!initialTerrId) return '';
     return (
       blocks
-        .filter((b) => b.territoryId === firstTerrId)
+        .filter((b) => b.territoryId === initialTerrId)
         .sort((a, b) => compareBlockCodes(a.code, b.code))[0]?.id || ''
     );
   });
+  const [fitTriggerNonce, setFitTriggerNonce] = useState<number>(0);
 
   // Borrador activo
   const [draftName, setDraftName] = useState<string>('');
@@ -201,6 +214,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
   const loadedEntityKeyRef = useRef<string>('');
   const lastFittedKeyRef = useRef<string>('');
+  const hasInitialFitRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const handledFocusNonceRef = useRef<number | null>(null);
   const pendingCreatedEntityRef = useRef<{
@@ -214,6 +228,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   const isPlacingPointsRef = useRef<boolean>(isPlacingPoints);
   const vertexToolRef = useRef<VertexTool>(vertexTool);
   const snapEnabledRef = useRef<boolean>(snapEnabled);
+  const isMapFullscreenRef = useRef<boolean>(isMapFullscreen);
   const altPressedRef = useRef<boolean>(false);
   const draftPolygonRef = useRef<LatLngTuple[]>(draftPolygon);
   const selectedBlockIdRef = useRef<string>(selectedBlockId);
@@ -224,6 +239,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   isPlacingPointsRef.current = isPlacingPoints;
   vertexToolRef.current = vertexTool;
   snapEnabledRef.current = snapEnabled;
+  isMapFullscreenRef.current = isMapFullscreen;
   draftPolygonRef.current = draftPolygon;
   selectedBlockIdRef.current = selectedBlockId;
   isDirtyRef.current = isDirty;
@@ -682,14 +698,14 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     setDraftDescription('');
 
     const map = mapRef.current;
-    if (map && parentTerr.polygon.length >= 2) {
+    if (parentTerr.polygon.length >= 2) {
       const parentBounds = L.latLngBounds(parentTerr.polygon);
       if (
         parentBounds.isValid() &&
-        (options?.fitParent || !map.getBounds().intersects(parentBounds))
+        (options?.fitParent || !map || !map.getBounds().intersects(parentBounds))
       ) {
-        map.invalidateSize();
-        map.fitBounds(parentBounds, { padding: [42, 42], maxZoom: 17 });
+        lastFittedKeyRef.current = '';
+        setFitTriggerNonce((n) => n + 1);
       }
     }
 
@@ -800,47 +816,32 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     );
   };
 
-  // Responder a solicitudes externas desde otras pestañas (ej. Territorios -> "+ Dibujar Manzana")
-  useEffect(() => {
-    if (!focusRequest || handledFocusNonceRef.current === focusRequest.nonce) {
-      return;
-    }
-    handledFocusNonceRef.current = focusRequest.nonce;
-
-    if (focusRequest.action === 'draw_territory') {
-      startDrawTerritory(true);
-      return;
-    }
-
-    const targetTerr = focusRequest.territoryId
-      ? sortedTerritories.find((t) => t.id === focusRequest.territoryId)
-      : selectedTerritory || sortedTerritories[0];
-
-    if (focusRequest.action === 'draw_block') {
-      if (targetTerr) {
-        startDrawBlock(targetTerr, undefined, undefined, {
-          skipDirtyConfirm: true,
-          fitParent: true,
-        });
+  const fitCoordsToMap = (
+    coords: LatLngTuple[],
+    options?: { maxZoom?: number; animate?: boolean }
+  ) => {
+    const map = mapRef.current;
+    if (!map || coords.length === 0) return;
+    const maxZoom = options?.maxZoom ?? 18;
+    const animate = options?.animate ?? true;
+    requestAnimationFrame(() => {
+      const currentMap = mapRef.current;
+      if (!currentMap) return;
+      currentMap.invalidateSize();
+      if (coords.length >= 2) {
+        const bounds = L.latLngBounds(coords);
+        if (bounds.isValid()) {
+          currentMap.fitBounds(bounds, {
+            padding: [36, 36],
+            maxZoom,
+            animate,
+          });
+        }
+      } else {
+        currentMap.setView(coords[0], Math.min(maxZoom, 17), { animate });
       }
-      return;
-    }
-
-    if (focusRequest.action === 'manage_rural_houses') {
-      if (targetTerr) {
-        startManageRuralHouses(targetTerr, true);
-      }
-      return;
-    }
-
-    if (targetTerr) {
-      loadedEntityKeyRef.current = '';
-      lastFittedKeyRef.current = '';
-      setMode('edit_territory');
-      setIsPlacingPoints(false);
-      setSelectedTerritoryId(targetTerr.id);
-    }
-  }, [focusRequest, sortedTerritories, blocks]);
+    });
+  };
 
   // Inicializar Mapa con Satélite por defecto + ResizeObserver + listeners estables
   useEffect(() => {
@@ -884,6 +885,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
+      setFitTriggerNonce((n) => n + 1);
     });
 
     return () => {
@@ -902,6 +904,68 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       previewLayerGroupRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const rafId = requestAnimationFrame(() => {
+      map.invalidateSize();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isMapFullscreen]);
+
+  useEffect(() => {
+    if (!isMapFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isMapFullscreen]);
+
+  // Responder a solicitudes externas desde otras pestañas (ej. Territorios -> "Editar" o "+ Dibujar Manzana")
+  useEffect(() => {
+    if (!focusRequest || handledFocusNonceRef.current === focusRequest.nonce) {
+      return;
+    }
+    handledFocusNonceRef.current = focusRequest.nonce;
+
+    if (focusRequest.action === 'draw_territory') {
+      startDrawTerritory(true);
+      return;
+    }
+
+    const targetTerr = focusRequest.territoryId
+      ? sortedTerritories.find((t) => t.id === focusRequest.territoryId)
+      : selectedTerritory || sortedTerritories[0];
+
+    if (focusRequest.action === 'draw_block') {
+      if (targetTerr) {
+        startDrawBlock(targetTerr, undefined, undefined, {
+          skipDirtyConfirm: true,
+          fitParent: true,
+        });
+      }
+      return;
+    }
+
+    if (focusRequest.action === 'manage_rural_houses') {
+      if (targetTerr) {
+        startManageRuralHouses(targetTerr, true);
+        setFitTriggerNonce((n) => n + 1);
+      }
+      return;
+    }
+
+    if (targetTerr) {
+      loadedEntityKeyRef.current = '';
+      lastFittedKeyRef.current = '';
+      setMode('edit_territory');
+      setIsPlacingPoints(false);
+      setSelectedTerritoryId(targetTerr.id);
+      setFitTriggerNonce((n) => n + 1);
+    }
+  }, [focusRequest, sortedTerritories, blocks]);
 
   // Alternar entre Satélite y Calles
   useEffect(() => {
@@ -939,42 +1003,56 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   // Ajustar zoom automáticamente al seleccionar otro territorio o manzana en modo edición
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || isDrawingNew || isPlacingPoints) return;
-    if (lastFittedKeyRef.current === activeEntityKey) return;
+    if (!map || mode === 'draw_territory') return;
+    if (isPlacingPoints && mode !== 'draw_block') return;
 
+    const fitKey =
+      mode === 'draw_block'
+        ? `draw_block:${activeParentTerritory?.id || 'none'}`
+        : activeEntityKey;
+    if (lastFittedKeyRef.current === fitKey) return;
+
+    const blockCoords = blocksOfSelectedTerritory.flatMap((b) => b.polygon);
     const ruralCoords = ruralHousesOfSelectedTerritory.map(
       (hp): LatLngTuple => [hp.lat, hp.lng]
     );
     const coords =
-      mode === 'edit_territory' || mode === 'manage_rural_houses'
+      mode === 'draw_block'
+        ? activeParentTerritory?.polygon &&
+          activeParentTerritory.polygon.length >= 2
+          ? activeParentTerritory.polygon
+          : blockCoords
+        : mode === 'edit_territory' || mode === 'manage_rural_houses'
         ? selectedTerritory?.polygon && selectedTerritory.polygon.length >= 2
           ? selectedTerritory.polygon
+          : blockCoords.length >= 2
+          ? blockCoords
           : ruralCoords
-        : selectedBlock?.polygon || selectedTerritory?.polygon;
+        : selectedBlock?.polygon && selectedBlock.polygon.length >= 2
+        ? selectedBlock.polygon
+        : selectedTerritory?.polygon && selectedTerritory.polygon.length >= 2
+        ? selectedTerritory.polygon
+        : blockCoords;
 
-    if (coords && coords.length >= 2) {
-      const bounds = L.latLngBounds(coords);
-      if (bounds.isValid()) {
-        lastFittedKeyRef.current = activeEntityKey;
-        map.invalidateSize();
-        map.fitBounds(bounds, {
-          padding: [42, 42],
-          maxZoom: mode === 'edit_block' ? 17 : 16,
-        });
-      }
-    } else if (coords && coords.length === 1) {
-      lastFittedKeyRef.current = activeEntityKey;
-      map.invalidateSize();
-      map.setView(coords[0], 16);
+    if (coords && coords.length > 0) {
+      lastFittedKeyRef.current = fitKey;
+      const animate = hasInitialFitRef.current;
+      hasInitialFitRef.current = true;
+      fitCoordsToMap(coords, {
+        maxZoom: 18,
+        animate,
+      });
     }
   }, [
     activeEntityKey,
     mode,
-    isDrawingNew,
     isPlacingPoints,
     selectedTerritory,
     selectedBlock,
+    activeParentTerritory,
+    blocksOfSelectedTerritory,
     ruralHousesOfSelectedTerritory,
+    fitTriggerNonce,
   ]);
 
   // Deshabilitar zoom por doble clic mientras trazamos puntos y cambiar cursor
@@ -1206,6 +1284,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
         } else if (vertexToolRef.current !== 'mover_esquinas') {
           e.preventDefault();
           keyboardHandlersRef.current.setMoveTool();
+        } else if (isMapFullscreenRef.current) {
+          e.preventDefault();
+          setIsMapFullscreen(false);
         }
       }
     };
@@ -1725,8 +1806,8 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     const bounds = L.latLngBounds(coords);
     if (bounds.isValid()) {
       map.fitBounds(bounds, {
-        padding: [42, 42],
-        maxZoom: isEditingBlock ? 17 : 16,
+        padding: [36, 36],
+        maxZoom: 18,
       });
     }
   };
@@ -3272,10 +3353,20 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
         </form>
 
         {/* Mapa Satelital Grande a la derecha */}
-        <div className="lg:col-span-8 relative">
+        <div
+          className={
+            isMapFullscreen
+              ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900'
+              : 'lg:col-span-8 relative'
+          }
+        >
           <div
             ref={mapContainerRef}
-            className="h-[68vh] lg:h-[78vh] w-full z-0 bg-slate-900"
+            className={
+              isMapFullscreen
+                ? 'h-full w-full z-0 bg-slate-900'
+                : 'h-[68vh] lg:h-[78vh] w-full z-0 bg-slate-900'
+            }
           />
 
           {/* Barra flotante rápida de herramienta dentro del mapa */}
@@ -3434,7 +3525,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           )}
 
           {/* Navegación rápida abajo a la izquierda */}
-          <div className="absolute bottom-3 left-3 z-[1000] flex items-center gap-1.5">
+          <div className="absolute bottom-3 left-3 z-[1000] flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={handleFitSelectedOnMap}
@@ -3450,6 +3541,49 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             >
               <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
               <span>Ver todos</span>
+            </button>
+            {isMapFullscreen && (
+              <button
+                type="button"
+                onClick={() =>
+                  setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
+                }
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsMapFullscreen((v) => !v)}
+              title={
+                isMapFullscreen
+                  ? 'Salir de pantalla completa'
+                  : 'Ver editor en pantalla completa'
+              }
+              aria-label={
+                isMapFullscreen
+                  ? 'Salir de pantalla completa'
+                  : 'Ver editor en pantalla completa'
+              }
+              className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border inline-flex items-center gap-1 cursor-pointer transition ${
+                isMapFullscreen
+                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                  : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/15'
+              }`}
+            >
+              {isMapFullscreen ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Salir</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span>Pantalla completa</span>
+                </>
+              )}
             </button>
           </div>
 
