@@ -296,7 +296,13 @@ export const GeneralMapView: React.FC<GeneralMapViewProps> = ({
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
     });
-    return () => cancelAnimationFrame(rafId);
+    const timerId = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
   }, [isMapFullscreen]);
 
   useEffect(() => {

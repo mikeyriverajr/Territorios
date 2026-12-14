@@ -444,7 +444,13 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
     });
-    return () => cancelAnimationFrame(rafId);
+    const timerId = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
   }, [isMapFullscreen]);
 
   useEffect(() => {

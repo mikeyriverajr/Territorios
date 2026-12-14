@@ -911,7 +911,13 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
     });
-    return () => cancelAnimationFrame(rafId);
+    const timerId = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
   }, [isMapFullscreen]);
 
   useEffect(() => {
@@ -3357,16 +3363,12 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           className={
             isMapFullscreen
               ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900'
-              : 'lg:col-span-8 relative'
+              : 'lg:col-span-8 relative h-[68vh] lg:h-[78vh]'
           }
         >
           <div
             ref={mapContainerRef}
-            className={
-              isMapFullscreen
-                ? 'h-full w-full z-0 bg-slate-900'
-                : 'h-[68vh] lg:h-[78vh] w-full z-0 bg-slate-900'
-            }
+            className="w-full h-full z-0 bg-slate-900"
           />
 
           {/* Barra flotante rápida de herramienta dentro del mapa */}
@@ -3524,69 +3526,6 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             </div>
           )}
 
-          {/* Navegación rápida abajo a la izquierda */}
-          <div className="absolute bottom-3 left-3 z-[1000] flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleFitSelectedOnMap}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
-            >
-              <MapPin className="w-3.5 h-3.5 text-amber-300" />
-              <span>Centrar</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleFitAllTerritories}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
-              <span>Ver todos</span>
-            </button>
-            {isMapFullscreen && (
-              <button
-                type="button"
-                onClick={() =>
-                  setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
-                }
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5 text-amber-300" />
-                <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setIsMapFullscreen((v) => !v)}
-              title={
-                isMapFullscreen
-                  ? 'Salir de pantalla completa'
-                  : 'Ver editor en pantalla completa'
-              }
-              aria-label={
-                isMapFullscreen
-                  ? 'Salir de pantalla completa'
-                  : 'Ver editor en pantalla completa'
-              }
-              className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border inline-flex items-center gap-1 cursor-pointer transition ${
-                isMapFullscreen
-                  ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
-                  : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/15'
-              }`}
-            >
-              {isMapFullscreen ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Salir</span>
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                  <span>Pantalla completa</span>
-                </>
-              )}
-            </button>
-          </div>
-
           {/* Toast flotante visible sobre el mapa */}
           {(savedToast || errorToast) && (
             <div
@@ -3605,20 +3544,85 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             </div>
           )}
 
-          <div className="absolute bottom-3 right-3 z-[1000] bg-slate-900/90 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-lg border border-white/15">
-            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>
-              {modeBadge.label}:{' '}
-              {mode === 'manage_rural_houses'
-                ? `${selectedTerritory?.name || 'Territorio'} (${
-                    ruralHousesOfSelectedTerritory.length
-                  } casas)`
-                : isEditingBlock
-                ? draftCodeOrNumber
-                  ? `Manzana ${draftCodeOrNumber}`
-                  : 'Sin código'
-                : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
-            </span>
+          {/* Barra inferior combinada: navegación rápida + estado */}
+          <div className="absolute bottom-3 left-3 right-3 z-[1000] flex flex-wrap items-end justify-between gap-2 pointer-events-none">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleFitSelectedOnMap}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <MapPin className="w-3.5 h-3.5 text-amber-300" />
+                <span>Centrar</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleFitAllTerritories}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
+                <span>Ver todos</span>
+              </button>
+              {isMapFullscreen && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMapStyle(mapStyle === 'satelite' ? 'calles' : 'satelite')
+                  }
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white text-xs font-bold shadow-lg border border-white/15 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5 text-amber-300" />
+                  <span>{mapStyle === 'satelite' ? '🗺️ Calles' : '🛰️ Satélite'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsMapFullscreen((v) => !v)}
+                title={
+                  isMapFullscreen
+                    ? 'Salir de pantalla completa'
+                    : 'Ver editor en pantalla completa'
+                }
+                aria-label={
+                  isMapFullscreen
+                    ? 'Salir de pantalla completa'
+                    : 'Ver editor en pantalla completa'
+                }
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold shadow-lg border inline-flex items-center gap-1 cursor-pointer transition ${
+                  isMapFullscreen
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                    : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/15'
+                }`}
+              >
+                {isMapFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Salir</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span>Pantalla completa</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="pointer-events-auto bg-slate-900/90 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-lg border border-white/15 max-w-full">
+              <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">
+                {modeBadge.label}:{' '}
+                {mode === 'manage_rural_houses'
+                  ? `${selectedTerritory?.name || 'Territorio'} (${
+                      ruralHousesOfSelectedTerritory.length
+                    } casas)`
+                  : isEditingBlock
+                  ? draftCodeOrNumber
+                    ? `Manzana ${draftCodeOrNumber}`
+                    : 'Sin código'
+                  : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
+              </span>
+            </div>
           </div>
         </div>
       </div>

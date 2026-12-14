@@ -435,7 +435,13 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     const rafId = requestAnimationFrame(() => {
       map.invalidateSize();
     });
-    return () => cancelAnimationFrame(rafId);
+    const timerId = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
   }, [showInitialBriefing, isMapFullscreen]);
 
   useEffect(() => {
@@ -1815,13 +1821,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       )}
 
       {/* COLUMNA IZQUIERDA: MAPA INTERACTIVO */}
-      <div
-        className={
-          isMapFullscreen
-            ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900 flex flex-col'
-            : 'relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col'
-        }
-      >
+      <div className="relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col">
         {/* Encabezado limpio en una sola fila */}
         <div className="bg-white border-b border-slate-200 px-3 py-2 flex items-center justify-between gap-2 z-10">
           <div className="flex items-center gap-2 min-w-0">
@@ -2000,7 +2000,13 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
         )}
 
         {/* Contenedor del mapa con controles flotantes */}
-        <div className="relative flex-1 min-h-[280px] lg:min-h-0 w-full">
+        <div
+          className={
+            isMapFullscreen
+              ? 'fixed inset-0 z-[1500] h-[100dvh] w-screen bg-slate-900'
+              : 'relative flex-1 min-h-[280px] lg:min-h-0 w-full'
+          }
+        >
           <div
             ref={mapContainerRef}
             className="w-full h-full z-0 bg-slate-900"
