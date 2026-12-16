@@ -14,6 +14,7 @@ import {
   MapPin,
   Maximize2,
   Minimize2,
+  MoreVertical,
   Move,
   Navigation,
   Plus,
@@ -67,6 +68,7 @@ import {
   syncGpsMarkerOnMap,
 } from '../services/gpsMarker';
 import { OfflineDownloadButton } from './OfflineDownloadButton';
+import { SyncStatusPill } from './SyncStatusPill';
 
 interface FieldMapViewProps {
   territories: Territory[];
@@ -122,6 +124,8 @@ interface FieldMapViewProps {
     territoryId: string,
     conductorName?: string
   ) => void;
+  pendingOfflineActions?: number;
+  onForceSync?: () => Promise<void> | void;
 }
 
 function escapeHtmlAttr(text: string): string {
@@ -163,6 +167,8 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
   onCompleteWholeTerritory,
   onResetTerritory,
   onCompleteAndReturnTerritory,
+  pendingOfflineActions = 0,
+  onForceSync,
 }) => {
   const selectableTerritories = useMemo(() => {
     if (canSwitchAllTerritories) return territories;
@@ -259,6 +265,8 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
   const [mapStyle, setMapStyle] = useState<'calles' | 'satelite'>('satelite');
   const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
+  const [mapBearing, setMapBearing] = useState<number>(0);
+  const [isActionsMenuOpen, setIsActionsMenuOpen] = useState<boolean>(false);
   const [showInitialBriefing, setShowInitialBriefing] = useState<boolean>(true);
   const [showReturnConfirmModal, setShowReturnConfirmModal] =
     useState<boolean>(false);
@@ -319,6 +327,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const currentTileStyleRef = useRef<'calles' | 'satelite' | null>(null);
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
@@ -372,9 +381,17 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       center: initialCenter,
       zoom: 15,
       zoomControl: false,
+      rotate: true,
+      bearing: 0,
+      touchRotate: true,
+      rotateControl: false,
+      shiftKeyRotate: true,
     });
 
-    L.control.zoom({ position: 'topleft' }).addTo(map);
+    const handleRotate = () => {
+      setMapBearing(map.getBearing());
+    };
+    map.on('rotate', handleRotate);
 
     const tileLayer = (
       mapStyle === 'satelite'
@@ -415,6 +432,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     return () => {
       cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
+      map.off('rotate', handleRotate);
       removeGpsMarkerFromMap(map, gpsLayerRef);
       removeConductorLocationsFromMap(map, coConductorMarkersRef);
       map.remove();
@@ -424,6 +442,29 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       overlaysGroupRef.current = null;
     };
   }, [hasActiveTerritory]);
+
+  useEffect(() => {
+    if (!isActionsMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (
+        actionsMenuRef.current &&
+        !actionsMenuRef.current.contains(e.target as Node)
+      ) {
+        setIsActionsMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsActionsMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isActionsMenuOpen]);
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -591,6 +632,8 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     const bounds = L.latLngBounds(coordsToFit);
     if (!bounds.isValid()) return;
 
+    map.setBearing?.(0);
+    setMapBearing(0);
     map.invalidateSize();
     map.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
   }, [activeTerritory?.id, hasActiveTerritory]);
@@ -1140,8 +1183,11 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
     );
   }
 
+  const normalizedBearing = ((mapBearing % 360) + 360) % 360;
+  const isMapRotated = normalizedBearing > 2 && normalizedBearing < 358;
+
   return (
-    <div className="flex flex-col lg:flex-row min-h-[calc(100vh-64px)] lg:h-[calc(100vh-64px)] bg-slate-100 lg:overflow-hidden">
+    <div className="flex flex-col lg:flex-row min-h-[100dvh] lg:min-h-0 lg:h-[calc(100vh-64px)] bg-slate-100 lg:overflow-hidden">
       {/* MODAL DE AVISO INICIAL AL ABRIR EL TERRITORIO */}
       {showInitialBriefing && (
         <div className="fixed inset-0 z-[2000] bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
@@ -1821,18 +1867,20 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
       )}
 
       {/* COLUMNA IZQUIERDA: MAPA INTERACTIVO */}
-      <div className="relative h-[68vh] sm:h-[72vh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col">
+      <div className="relative h-[72dvh] sm:h-[74dvh] shrink-0 lg:h-full lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col">
         {/* Encabezado limpio en una sola fila */}
-        <div className="bg-white border-b border-slate-200 px-3 py-2 flex items-center justify-between gap-2 z-10">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              onClick={onBack}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs sm:text-sm cursor-pointer shrink-0"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              Salidas
-            </button>
+        <div className="bg-white border-b border-slate-200 px-2.5 sm:px-3 py-1.5 flex items-center justify-between gap-2 z-20 shrink-0">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Volver a Salidas"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs sm:text-sm cursor-pointer shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span className="hidden sm:inline">Salidas</span>
+          </button>
 
+          <div className="flex-1 min-w-0">
             {canSwitchAllTerritories && selectableTerritories.length > 1 ? (
               <select
                 value={activeTerritory.id}
@@ -1841,7 +1889,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                   onSelectTerritory(e.target.value);
                   setSelectedPointId(null);
                 }}
-                className="min-w-0 px-2.5 py-1.5 rounded-xl border-2 border-blue-700 bg-blue-50 text-blue-950 font-extrabold text-xs sm:text-sm cursor-pointer truncate"
+                className="w-full max-w-xs px-2.5 py-1.5 rounded-xl border-2 border-blue-700 bg-blue-50 text-blue-950 font-extrabold text-xs sm:text-sm cursor-pointer truncate"
               >
                 {selectableTerritories.map((t) => (
                   <option key={t.id} value={t.id}>
@@ -1849,144 +1897,168 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                   </option>
                 ))}
               </select>
-            ) : (
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="font-black text-sm sm:text-base text-slate-900 truncate">
-                  {activeTerritory.name}
-                </span>
-                {selectableTerritories.length > 1 && (
-                  <span className="shrink-0 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-black text-[11px]">
-                    {Math.max(
-                      1,
-                      selectableTerritories.findIndex(
-                        (t) => t.id === activeTerritory.id
-                      ) + 1
-                    )}
-                    /{selectableTerritories.length}
-                  </span>
-                )}
+            ) : selectableTerritories.length > 1 ? (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {selectableTerritories.map((t) => {
+                  const isActive = t.id === activeTerritory.id;
+                  const tBlocks = blocks.filter((b) => b.territoryId === t.id);
+                  const tDone = tBlocks.filter(
+                    (b) => b.status === 'completada'
+                  ).length;
+                  const tRural = housePoints.filter((p) =>
+                    t.type === 'rural'
+                      ? p.territoryId === t.id && p.category !== 'no_visitar'
+                      : p.territoryId === t.id && p.category === 'casa_rural'
+                  );
+                  const tRuralDone = tRural.filter(
+                    (p) => p.status === 'atendido'
+                  ).length;
+                  const isAllDone =
+                    t.status === 'completado' ||
+                    (tBlocks.length > 0 && tDone === tBlocks.length) ||
+                    (tBlocks.length === 0 &&
+                      tRural.length > 0 &&
+                      tRuralDone === tRural.length);
+
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        if (!selectableTerritoryIdSet.has(t.id)) return;
+                        onSelectTerritory(t.id);
+                        setSelectedPointId(null);
+                      }}
+                      className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-extrabold text-xs cursor-pointer transition ${
+                        isActive
+                          ? 'bg-blue-700 text-white border-blue-800 shadow-xs'
+                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-blue-50 hover:border-blue-300'
+                      }`}
+                    >
+                      <span>{t.name}</span>
+                      {(tBlocks.length > 0 || tRural.length > 0) && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                            isActive
+                              ? isAllDone
+                                ? 'bg-emerald-400/25 text-emerald-100'
+                                : 'bg-white/20 text-white'
+                              : isAllDone
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-200/80 text-slate-700'
+                          }`}
+                        >
+                          {isAllDone
+                            ? '✓'
+                            : tBlocks.length > 0
+                            ? `${tDone}/${tBlocks.length}`
+                            : `${tRuralDone}/${tRural.length}`}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+            ) : (
+              <span className="font-black text-sm sm:text-base text-slate-900 truncate block">
+                {activeTerritory.name}
+              </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {currentConductor && !liveLocationUnavailable && (
-              <button
-                type="button"
-                onClick={() => setIsSharingLocation((prev) => !prev)}
-                title={
-                  isSharingLocation
-                    ? 'Tu ubicación se comparte automáticamente con tu grupo y el Siervo de Territorios. Toca para pausar.'
-                    : 'Ubicación pausada. Toca para reanudar.'
-                }
-                className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-extrabold text-xs cursor-pointer border transition ${
-                  isSharingLocation
-                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
-                    : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'
-                }`}
-              >
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    isSharingLocation
-                      ? isBroadcasting
-                        ? 'bg-emerald-500 animate-pulse'
-                        : 'bg-amber-500 animate-pulse'
-                      : 'bg-slate-400'
-                  }`}
-                />
-                <span className="hidden sm:inline">
-                  {isSharingLocation ? 'En vivo' : 'Pausada'}
-                </span>
-                <Radio className="w-3.5 h-3.5 sm:hidden shrink-0" />
-              </button>
-            )}
-            <OfflineDownloadButton
-              territories={[activeTerritory]}
-              variant="compact"
-            />
+          <div
+            ref={actionsMenuRef}
+            className="flex items-center gap-1.5 shrink-0 relative"
+          >
+            <div className="lg:hidden">
+              <SyncStatusPill
+                compact
+                hideWhenSynced
+                tone="light"
+                pendingOfflineActions={pendingOfflineActions}
+                onForceSync={onForceSync}
+              />
+            </div>
+
             <button
               type="button"
-              onClick={handleSharePublisherLink}
-              title="Copiar y compartir link para publicadores por WhatsApp"
-              className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700 font-extrabold text-xs cursor-pointer shadow-2xs transition"
+              onClick={() => setIsActionsMenuOpen((prev) => !prev)}
+              aria-label="Más opciones"
+              aria-expanded={isActionsMenuOpen}
+              title="Más opciones"
+              className="relative inline-flex items-center justify-center w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer transition"
             >
-              <Share2 className="w-3.5 h-3.5 shrink-0" />
-              <span>{copiedPubLink ? '¡Link copiado!' : 'Link Publicadores'}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Barra visible de pestañas/píldoras cuando la salida o asignación tiene más de un mapa */}
-        {!canSwitchAllTerritories && selectableTerritories.length > 1 && (
-          <div className="bg-blue-50/95 border-b border-blue-200 px-3 py-2 flex items-center gap-2 overflow-x-auto z-10 shrink-0">
-            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-white font-black text-[11px] uppercase tracking-wide shadow-2xs">
-              <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span>{selectableTerritories.length} mapas</span>
-            </span>
-
-            <div className="flex items-center gap-1.5 min-w-0">
-              {selectableTerritories.map((t) => {
-                const isActive = t.id === activeTerritory.id;
-                const tBlocks = blocks.filter((b) => b.territoryId === t.id);
-                const tDone = tBlocks.filter(
-                  (b) => b.status === 'completada'
-                ).length;
-                const tRural = housePoints.filter((p) =>
-                  t.type === 'rural'
-                    ? p.territoryId === t.id && p.category !== 'no_visitar'
-                    : p.territoryId === t.id && p.category === 'casa_rural'
-                );
-                const tRuralDone = tRural.filter(
-                  (p) => p.status === 'atendido'
-                ).length;
-                const isAllDone =
-                  t.status === 'completado' ||
-                  (tBlocks.length > 0 && tDone === tBlocks.length) ||
-                  (tBlocks.length === 0 &&
-                    tRural.length > 0 &&
-                    tRuralDone === tRural.length);
-
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => {
-                      if (!selectableTerritoryIdSet.has(t.id)) return;
-                      onSelectTerritory(t.id);
-                      setSelectedPointId(null);
-                    }}
-                    className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border-2 font-extrabold text-xs cursor-pointer transition ${
-                      isActive
-                        ? 'bg-blue-700 text-white border-blue-800 shadow-sm'
-                        : 'bg-white text-slate-800 border-blue-300 hover:bg-blue-100/70'
+              <MoreVertical className="w-4 h-4" />
+              {currentConductor &&
+                !liveLocationUnavailable &&
+                isSharingLocation && (
+                  <span
+                    className={`absolute top-1 right-1 w-2 h-2 rounded-full ring-2 ring-white ${
+                      isBroadcasting
+                        ? 'bg-emerald-500 animate-pulse'
+                        : 'bg-amber-500 animate-pulse'
                     }`}
-                  >
-                    <span>{t.name}</span>
-                    {(tBlocks.length > 0 || tRural.length > 0) && (
-                      <span
-                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
-                          isActive
-                            ? isAllDone
-                              ? 'bg-emerald-400/25 text-emerald-100'
-                              : 'bg-white/20 text-white'
-                            : isAllDone
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {isAllDone
-                          ? '✓'
-                          : tBlocks.length > 0
-                          ? `${tDone}/${tBlocks.length}`
-                          : `${tRuralDone}/${tRural.length}`}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+                  />
+                )}
+            </button>
+
+            <div
+              className={`${
+                isActionsMenuOpen ? 'block' : 'hidden'
+              } absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl shadow-2xl border border-slate-200 p-2.5 space-y-2 z-[1200]`}
+            >
+              <button
+                type="button"
+                onClick={handleSharePublisherLink}
+                className="w-full px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs flex items-center justify-between gap-2 cursor-pointer transition"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Share2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {copiedPubLink ? '¡Link copiado!' : 'Link Publicadores'}
+                  </span>
+                </span>
+                <span className="text-[10px] font-bold text-emerald-100">
+                  WhatsApp
+                </span>
+              </button>
+
+              {currentConductor && !liveLocationUnavailable && (
+                <button
+                  type="button"
+                  onClick={() => setIsSharingLocation((prev) => !prev)}
+                  className={`w-full px-3 py-2.5 rounded-xl font-extrabold text-xs flex items-center justify-between gap-2 cursor-pointer border transition ${
+                    isSharingLocation
+                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Radio className="w-4 h-4 shrink-0" />
+                    <span>Ubicación en vivo</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-black">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        isSharingLocation
+                          ? isBroadcasting
+                            ? 'bg-emerald-500 animate-pulse'
+                            : 'bg-amber-500 animate-pulse'
+                          : 'bg-slate-400'
+                      }`}
+                    />
+                    {isSharingLocation ? 'En vivo' : 'Pausada'}
+                  </span>
+                </button>
+              )}
+
+              <OfflineDownloadButton
+                territories={[activeTerritory]}
+                variant="card"
+              />
             </div>
           </div>
-        )}
+        </div>
 
         {(gpsStatusText || currentUserBlock) && (
           <div className="bg-blue-900 text-white px-3.5 py-1.5 text-xs sm:text-sm font-bold flex items-center justify-between z-10">
@@ -2012,8 +2084,8 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
             className="w-full h-full z-0 bg-slate-900"
           />
 
-          {/* Fila flotante superior: aviso táctil + botón Satélite/Calles */}
-          <div className="absolute top-2.5 left-12 right-2.5 z-[1000] flex items-center justify-between gap-2 pointer-events-none">
+          {/* Fila flotante superior: banners activos + controles Satélite/Calles/Norte/Pantalla completa */}
+          <div className="absolute top-2.5 left-2.5 right-2.5 z-[1000] flex items-center justify-between gap-2 pointer-events-none">
             {movingPointId ? (
               <div className="pointer-events-auto bg-amber-500 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-black shadow-lg border-2 border-white flex items-center gap-2 flex-wrap">
                 <Move className="w-3.5 h-3.5 shrink-0" />
@@ -2043,18 +2115,37 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                   Toca pines o casas para armar ruta ({selectedRuralRouteIds.length}/9)
                 </span>
               </div>
-            ) : (
-              <div className="bg-slate-900/80 backdrop-blur-xs text-white px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold shadow-md border border-white/15 flex items-center gap-1.5 min-w-0">
-                <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span className="truncate">
-                  {isRuralTerritory
-                    ? 'Toque en el mapa para marcar una casa rural'
-                    : 'Toque una casa en el mapa para anotar'}
-                </span>
-              </div>
-            )}
+            ) : null}
 
-            <div className="pointer-events-auto shrink-0 flex items-center gap-1.5">
+            <div className="pointer-events-auto ml-auto shrink-0 flex items-center gap-1.5">
+              {isMapRotated && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    mapInstanceRef.current?.setBearing(0);
+                    setMapBearing(0);
+                  }}
+                  title="Orientar al Norte"
+                  aria-label="Orientar mapa al Norte"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white text-slate-900 font-black text-xs shadow-lg border border-slate-300 cursor-pointer transition"
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    style={{
+                      transform: `rotate(${mapBearing}deg)`,
+                      transition: 'transform 0.08s linear',
+                    }}
+                    aria-hidden="true"
+                  >
+                    <polygon points="12,2 17,12 12,10 7,12" fill="#dc2626" />
+                    <polygon points="12,22 17,12 12,14 7,12" fill="#94a3b8" />
+                  </svg>
+                  <span>N</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() =>
@@ -2063,7 +2154,7 @@ export const FieldMapView: React.FC<FieldMapViewProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-950 text-white font-bold text-xs shadow-lg border border-white/20 cursor-pointer"
               >
                 <Layers className="w-3.5 h-3.5 text-amber-300" />
-                <span>{mapStyle === 'calles' ? '🛰️ Satélite' : '🗺️ Calles'}</span>
+                <span>{mapStyle === 'calles' ? 'Satélite' : 'Calles'}</span>
               </button>
 
               <button

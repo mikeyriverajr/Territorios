@@ -17,6 +17,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "jszip": "^3.10.1",
     "leaflet": "^1.9.4",
+    "leaflet-rotate": "^0.6.2",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

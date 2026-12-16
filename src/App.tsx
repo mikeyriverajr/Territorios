@@ -1172,10 +1172,18 @@ export const App: React.FC = () => {
     );
   }
 
+  const hideGlobalHeaderOnMobile = Boolean(
+    mapOpenForTerritoryId && !isGeneralMapOpen
+  );
+
   return (
     <ErrorBoundary>
       <div className="min-h-screen flex flex-col bg-slate-100">
-      <header className="h-16 bg-slate-900 text-white px-3 sm:px-6 flex items-center justify-between shadow-md z-30 shrink-0">
+      <header
+        className={`h-16 bg-slate-900 text-white px-3 sm:px-6 ${
+          hideGlobalHeaderOnMobile ? 'hidden lg:flex' : 'flex'
+        } items-center justify-between shadow-md z-30 shrink-0`}
+      >
         <button
           type="button"
           onClick={() => {
@@ -1338,6 +1346,11 @@ export const App: React.FC = () => {
             onCompleteWholeTerritory={handleCompleteWholeTerritory}
             onResetTerritory={handleResetTerritory}
             onCompleteAndReturnTerritory={handleCompleteAndReturnTerritory}
+            pendingOfflineActions={db.offlineQueue.length}
+            onForceSync={async () => {
+              const merged = await forceSyncNow();
+              if (merged) setDb(merged);
+            }}
           />
         ) : authRole === 'conductor' && loggedConductor ? (
           <ConductorPortal

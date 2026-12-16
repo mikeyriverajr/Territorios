@@ -1,6 +1,8 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import 'leaflet-rotate';
 import './index.css';
 import App from './App.tsx';
 

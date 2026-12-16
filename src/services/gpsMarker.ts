@@ -79,6 +79,7 @@ export function syncGpsMarkerOnMap(
       zIndexOffset: 600,
       interactive: false,
       keyboard: false,
+      rotateWithView: true,
     }).addTo(map);
 
     let accuracyCircle: L.Circle | null = null;

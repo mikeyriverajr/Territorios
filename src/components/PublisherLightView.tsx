@@ -134,6 +134,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   // Vista satelital por defecto
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
   const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
+  const [mapBearing, setMapBearing] = useState<number>(0);
 
   const activeTerritory = useMemo(
     () =>
@@ -399,7 +400,18 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     const map = L.map(mapContainerRef.current, {
       center,
       zoom: 15,
+      zoomControl: false,
+      rotate: true,
+      bearing: 0,
+      touchRotate: true,
+      rotateControl: false,
+      shiftKeyRotate: true,
     });
+
+    const handleRotate = () => {
+      setMapBearing(map.getBearing());
+    };
+    map.on('rotate', handleRotate);
 
     const tile = L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -431,6 +443,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     return () => {
       cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
+      map.off('rotate', handleRotate);
       removeGpsMarkerFromMap(map, gpsLayerRef);
       removeConductorLocationsFromMap(map, conductorMarkersRef);
       map.remove();
@@ -503,6 +516,8 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
   // Ajustar vista al territorio activo
   useEffect(() => {
     if (!mapRef.current || !activeTerritory?.polygon?.length) return;
+    mapRef.current.setBearing?.(0);
+    setMapBearing(0);
     const bounds = L.latLngBounds(activeTerritory.polygon);
     mapRef.current.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
   }, [activeTerritory?.id]);
@@ -885,6 +900,9 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
     );
   }
 
+  const normalizedBearing = ((mapBearing % 360) + 360) % 360;
+  const isMapRotated = normalizedBearing > 2 && normalizedBearing < 358;
+
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
       {/* Encabezado compacto */}
@@ -999,7 +1017,7 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
         }
       >
         {/* Cinta superior flotante indicando que tocar el mapa anota directamente */}
-        <div className="absolute top-2.5 left-12 right-3 z-[1000] pointer-events-none flex justify-between items-center gap-2">
+        <div className="absolute top-2.5 left-2.5 right-3 z-[1000] pointer-events-none flex justify-between items-center gap-2">
           {movingPointId ? (
             <div className="pointer-events-auto bg-amber-500 text-slate-950 px-3 py-1.5 rounded-xl text-xs font-black shadow-lg border-2 border-white flex items-center gap-2 flex-wrap">
               <Move className="w-3.5 h-3.5 shrink-0" />
@@ -1042,6 +1060,34 @@ export const PublisherLightView: React.FC<PublisherLightViewProps> = ({
           )}
 
           <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+            {isMapRotated && (
+              <button
+                type="button"
+                onClick={() => {
+                  mapRef.current?.setBearing(0);
+                  setMapBearing(0);
+                }}
+                title="Orientar al Norte"
+                aria-label="Orientar mapa al Norte"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/95 hover:bg-white text-slate-900 font-black text-xs shadow-lg border border-slate-300 cursor-pointer transition"
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  style={{
+                    transform: `rotate(${mapBearing}deg)`,
+                    transition: 'transform 0.08s linear',
+                  }}
+                  aria-hidden="true"
+                >
+                  <polygon points="12,2 17,12 12,10 7,12" fill="#dc2626" />
+                  <polygon points="12,22 17,12 12,14 7,12" fill="#94a3b8" />
+                </svg>
+                <span>N</span>
+              </button>
+            )}
+
             {isMapFullscreen && (
               <button
                 type="button"
