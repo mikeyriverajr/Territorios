@@ -1932,6 +1932,26 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     const res = validateAndBuildSavePayload();
     if (!res) return;
 
+    if (
+      (res.kind === 'create_territory' || res.kind === 'update_territory') &&
+      duplicateTerritoryMatch
+    ) {
+      const proceed = window.confirm(
+        `Ya existe el Territorio ${duplicateTerritoryMatch.number} ("${duplicateTerritoryMatch.name}").\n\n¿Deseas guardar igualmente con un número duplicado?`
+      );
+      if (!proceed) return;
+    }
+
+    if (
+      (res.kind === 'create_block' || res.kind === 'update_block') &&
+      duplicateBlockMatch
+    ) {
+      const proceed = window.confirm(
+        `Ya existe la manzana "${duplicateBlockMatch.code}" en este territorio.\n\n¿Deseas guardar igualmente con un código duplicado?`
+      );
+      if (!proceed) return;
+    }
+
     clearPreviewGraphics();
     setIsPlacingPoints(false);
 

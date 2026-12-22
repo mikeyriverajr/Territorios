@@ -95,13 +95,83 @@ export function getDistanceMeters(a: LatLngTuple, b: LatLngTuple): number {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
+export type KmlImportWarningKind =
+  | 'duplicate_territory_number'
+  | 'fallback_territory_number'
+  | 'duplicate_block_code'
+  | 'block_outside_territory'
+  | 'block_prefix_mismatch';
+
+export interface KmlImportWarning {
+  kind: KmlImportWarningKind;
+  severity: 'error' | 'warning';
+  message: string;
+  details?: string;
+}
+
+/**
+ * Calcula la distancia mínima en metros desde un punto [lat, lng] hasta un polígono.
+ * Devuelve 0 si el punto cae dentro del polígono.
+ */
+export function distanceToPolygonMeters(
+  point: LatLngTuple,
+  polygon: LatLngTuple[]
+): number {
+  if (polygon.length === 0) return Infinity;
+  if (polygon.length === 1) return getDistanceMeters(point, polygon[0]);
+  if (polygon.length >= 3 && isPointInPolygon(point, polygon)) {
+    return 0;
+  }
+
+  const cosLat = Math.cos((point[0] * Math.PI) / 180) || 1;
+  const px = point[1] * cosLat;
+  const py = point[0];
+  let minDistance = Infinity;
+
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    const ax = a[1] * cosLat;
+    const ay = a[0];
+    const bx = b[1] * cosLat;
+    const by = b[0];
+
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let closest: LatLngTuple = a;
+    if (lenSq > 0) {
+      const t = Math.max(
+        0,
+        Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)
+      );
+      closest = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    }
+
+    const dist = getDistanceMeters(point, closest);
+    if (dist < minDistance) {
+      minDistance = dist;
+    }
+  }
+
+  return minDistance;
+}
+
+function formatDistanceLabel(meters: number): string {
+  if (meters >= 1000) {
+    return `${(meters / 1000).toFixed(2)} km`;
+  }
+  return `${Math.round(meters)} m`;
+}
+
 /**
  * Extrae el número de territorio de nombres como "Territorio 1", "Territorio 12 (Rural)", "T3", "1"
+ * Tolera typos comunes como "Terrritorio 118".
  */
 export function extractTerritoryNumber(name: string): number | null {
   const clean = name.trim();
-  // Caso 1: "Territorio 14" o "Terr. 4" o "T-4"
-  const matchTerr = clean.match(/(?:territorio|terr\.?|t)[\s\-_#]*(\d+)/i);
+  // Caso 1: "Territorio 14", "Terrritorio 118", "Terr. 4" o "T-4"
+  const matchTerr = clean.match(/(?:ter+itorio|terr+\.?|t)[\s\-_#]*(\d+)/i);
   if (matchTerr) {
     return parseInt(matchTerr[1], 10);
   }
@@ -149,8 +219,12 @@ export function parseBlockCodeAndTerritoryNumber(rawName: string): {
 
 /**
  * ARCHIVO 1: Importa el archivo KML/KMZ de los Territorios Individuales (Polígonos generales)
+ * y devuelve advertencias ante números duplicados o sin número explícito.
  */
-export function parseTerritoriesKml(kmlText: string): Territory[] {
+export function analyzeTerritoriesKml(kmlText: string): {
+  territories: Territory[];
+  warnings: KmlImportWarning[];
+} {
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(kmlText, 'text/xml');
   if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
@@ -158,8 +232,10 @@ export function parseTerritoriesKml(kmlText: string): Territory[] {
   }
   const placemarks = Array.from(xmlDoc.getElementsByTagName('Placemark'));
   const territories: Territory[] = [];
+  const warnings: KmlImportWarning[] = [];
   const usedIds = new Set<string>();
   const usedNumbers = new Set<number>();
+  const namesByExplicitNumber = new Map<number, string[]>();
   const startedAtToday = getLocalTodayIso();
 
   placemarks.forEach((pm, index) => {
@@ -183,7 +259,18 @@ export function parseTerritoriesKml(kmlText: string): Territory[] {
       while (usedNumbers.has(number)) {
         number += 1;
       }
+      warnings.push({
+        kind: 'fallback_territory_number',
+        severity: 'warning',
+        message: `El polígono "${rawName}" no tiene un número de territorio reconocible; se le asignó el N° ${number}.`,
+        details: 'Verifica el nombre en el KML para evitar que se numere por posición.',
+      });
+    } else {
+      const existingNames = namesByExplicitNumber.get(number) || [];
+      existingNames.push(rawName);
+      namesByExplicitNumber.set(number, existingNames);
     }
+
     let id = `terr-${number}`;
     if (usedIds.has(id)) {
       id = `terr-${number}-${index + 1}`;
@@ -208,54 +295,192 @@ export function parseTerritoriesKml(kmlText: string): Territory[] {
     });
   });
 
-  return territories.sort((a, b) => a.number - b.number);
+  namesByExplicitNumber.forEach((names, number) => {
+    if (names.length > 1) {
+      warnings.push({
+        kind: 'duplicate_territory_number',
+        severity: 'error',
+        message: `Número de territorio duplicado (${number}): aparece ${names.length} veces en el Archivo 1.`,
+        details: `Elementos en conflicto: ${names.join(', ')}`,
+      });
+    }
+  });
+
+  return {
+    territories: territories.sort((a, b) => a.number - b.number),
+    warnings,
+  };
 }
 
 /**
- * Encuentra a qué territorio pertenece una manzana o punto de casa usando:
- * 1) Número de territorio explícito en el código de la manzana (ej. "1A" -> Territorio 1) o carpeta KML
- * 2) Punto dentro de Polígono (Ray-Casting geográfico sobre los polígonos del Archivo 1)
- * 3) Polígono más cercano por distancia GPS si quedó justo sobre la calle divisoria
+ * ARCHIVO 1: Importa el archivo KML/KMZ de los Territorios Individuales (Polígonos generales)
+ */
+export function parseTerritoriesKml(kmlText: string): Territory[] {
+  return analyzeTerritoriesKml(kmlText).territories;
+}
+
+interface TerritoryMatchResult {
+  territory: Territory | null;
+  matchedBy: 'polygon' | 'code' | 'folder' | 'nearest' | 'none';
+  insidePolygon: boolean;
+  distanceMeters: number;
+}
+
+/**
+ * Encuentra a qué territorio pertenece una manzana o punto de casa priorizando la geometría:
+ * 1) Punto/centroide dentro de un polígono de territorio (Ray-Casting).
+ *    Si varios polígonos se solapan, desempata por prefijo de código o carpeta KML.
+ * 2) Respaldo cuando cae fuera de todos los polígonos: por prefijo de código,
+ *    por carpeta KML, o por polígono más cercano (distancia mínima al borde).
  */
 function matchTerritoryForFeature(
   pointOrCentroid: LatLngTuple,
   codeTerritoryNumber: number | null,
   folderTerritoryNumber: number | null,
   territories: Territory[]
-): Territory | null {
-  if (territories.length === 0) return null;
+): TerritoryMatchResult {
+  if (territories.length === 0) {
+    return {
+      territory: null,
+      matchedBy: 'none',
+      insidePolygon: false,
+      distanceMeters: Infinity,
+    };
+  }
 
-  // 1. Por código de manzana directo (ej. "1A" -> Territorio 1)
+  // 1. Primero por contención geográfica real dentro del polígono de territorio
+  const containingTerrs = territories.filter((terr) =>
+    isPointInPolygon(pointOrCentroid, terr.polygon)
+  );
+  if (containingTerrs.length > 0) {
+    let chosen = containingTerrs[0];
+    if (containingTerrs.length > 1) {
+      const byCode =
+        codeTerritoryNumber !== null
+          ? containingTerrs.find((t) => t.number === codeTerritoryNumber)
+          : undefined;
+      const byFolder =
+        folderTerritoryNumber !== null
+          ? containingTerrs.find((t) => t.number === folderTerritoryNumber)
+          : undefined;
+      chosen = byCode || byFolder || containingTerrs[0];
+    }
+    return {
+      territory: chosen,
+      matchedBy: 'polygon',
+      insidePolygon: true,
+      distanceMeters: 0,
+    };
+  }
+
+  const pickClosest = (candidates: Territory[]): { terr: Territory; dist: number } => {
+    let closest = candidates[0];
+    let minDistance = Infinity;
+    for (const terr of candidates) {
+      const dist = distanceToPolygonMeters(pointOrCentroid, terr.polygon);
+      if (dist < minDistance) {
+        minDistance = dist;
+        closest = terr;
+      }
+    }
+    return { terr: closest, dist: minDistance };
+  };
+
+  // 2. Respaldo si cayó fuera de todos los polígonos: código de manzana
   if (codeTerritoryNumber !== null) {
-    const byNum = territories.find((t) => t.number === codeTerritoryNumber);
-    if (byNum) return byNum;
-  }
-
-  // 2. Por intersección geográfica: ¿dentro de qué polígono de territorio cae el punto/centroide?
-  for (const terr of territories) {
-    if (isPointInPolygon(pointOrCentroid, terr.polygon)) {
-      return terr;
+    const byNum = territories.filter((t) => t.number === codeTerritoryNumber);
+    if (byNum.length > 0) {
+      const { terr, dist } = pickClosest(byNum);
+      return {
+        territory: terr,
+        matchedBy: 'code',
+        insidePolygon: false,
+        distanceMeters: dist,
+      };
     }
   }
 
-  // 3. Por nombre de la carpeta KML contenedora (ej. <Folder><name>Territorio 3</name>...)
+  // 3. Respaldo: nombre de carpeta KML contenedora
   if (folderTerritoryNumber !== null) {
-    const byFolder = territories.find((t) => t.number === folderTerritoryNumber);
-    if (byFolder) return byFolder;
-  }
-
-  // 4. Respaldo: el territorio cuyo centroide esté más cerca físicamente
-  let closest = territories[0];
-  let minDistance = Infinity;
-  for (const terr of territories) {
-    const centroid = getPolygonCentroid(terr.polygon);
-    const dist = getDistanceMeters(pointOrCentroid, centroid);
-    if (dist < minDistance) {
-      minDistance = dist;
-      closest = terr;
+    const byFolder = territories.filter((t) => t.number === folderTerritoryNumber);
+    if (byFolder.length > 0) {
+      const { terr, dist } = pickClosest(byFolder);
+      return {
+        territory: terr,
+        matchedBy: 'folder',
+        insidePolygon: false,
+        distanceMeters: dist,
+      };
     }
   }
-  return closest;
+
+  // 4. Último respaldo: territorio con el borde más cercano físicamente
+  const { terr, dist } = pickClosest(territories);
+  return {
+    territory: terr,
+    matchedBy: 'nearest',
+    insidePolygon: false,
+    distanceMeters: dist,
+  };
+}
+
+/**
+ * Valida la consistencia entre territorios y manzanas importadas:
+ * detecta códigos de manzana duplicados dentro del mismo territorio
+ * y manzanas cuyo centroide queda fuera del polígono de su territorio.
+ */
+export function validateImportedMaps(
+  territories: Territory[],
+  blocks: Block[]
+): KmlImportWarning[] {
+  const warnings: KmlImportWarning[] = [];
+  const territoryById = new Map(territories.map((t) => [t.id, t]));
+
+  // Códigos de manzana duplicados dentro del mismo territorio
+  const countsByTerrAndCode = new Map<string, Map<string, number>>();
+  for (const b of blocks) {
+    const codeKey = b.code.trim().toUpperCase();
+    let terrMap = countsByTerrAndCode.get(b.territoryId);
+    if (!terrMap) {
+      terrMap = new Map<string, number>();
+      countsByTerrAndCode.set(b.territoryId, terrMap);
+    }
+    terrMap.set(codeKey, (terrMap.get(codeKey) || 0) + 1);
+  }
+
+  countsByTerrAndCode.forEach((terrMap, terrId) => {
+    const duplicates: string[] = [];
+    terrMap.forEach((cnt, code) => {
+      if (cnt > 1) duplicates.push(`${code} (×${cnt})`);
+    });
+    if (duplicates.length > 0) {
+      const terrName = territoryById.get(terrId)?.name || terrId;
+      warnings.push({
+        kind: 'duplicate_block_code',
+        severity: 'error',
+        message: `${terrName} tiene códigos de manzana duplicados: ${duplicates.sort().join(', ')}.`,
+        details: 'Revisa si faltó un polígono de territorio o si hay nombres repetidos en el Archivo 2.',
+      });
+    }
+  });
+
+  // Manzanas fuera del polígono de su territorio
+  for (const b of blocks) {
+    const terr = territoryById.get(b.territoryId);
+    if (!terr || terr.polygon.length < 3 || b.polygon.length < 3) continue;
+    const centroid = getPolygonCentroid(b.polygon);
+    const dist = distanceToPolygonMeters(centroid, terr.polygon);
+    if (dist > 50) {
+      warnings.push({
+        kind: 'block_outside_territory',
+        severity: dist > 300 ? 'error' : 'warning',
+        message: `Manzana ${b.code} quedó fuera de ${terr.name} (a ${formatDistanceLabel(dist)} del borde).`,
+        details: 'Puede faltar el polígono de su territorio en el Archivo 1 o estar mal dibujado.',
+      });
+    }
+  }
+
+  return warnings;
 }
 
 /**
@@ -269,6 +494,7 @@ export function parseBlocksAndHousesKml(
   blocks: Block[];
   ruralAndAlertPoints: HousePoint[];
   updatedTerritories: Territory[];
+  warnings: KmlImportWarning[];
 } {
   const parser = new DOMParser();
   const xmlDoc = parser.parseFromString(kmlText, 'text/xml');
@@ -279,6 +505,7 @@ export function parseBlocksAndHousesKml(
 
   const blocks: Block[] = [];
   const ruralAndAlertPoints: HousePoint[] = [];
+  const matchWarnings: KmlImportWarning[] = [];
 
   placemarks.forEach((pm, index) => {
     const nameEl = pm.getElementsByTagName('name')[0];
@@ -314,12 +541,35 @@ export function parseBlocksAndHousesKml(
 
       const centroid = getPolygonCentroid(polygon);
       const { code, territoryNumber } = parseBlockCodeAndTerritoryNumber(rawName);
-      const matchedTerritory = matchTerritoryForFeature(
+      const matchResult = matchTerritoryForFeature(
         centroid,
         territoryNumber,
         folderTerritoryNumber,
         territories
       );
+      const matchedTerritory = matchResult.territory;
+
+      if (matchedTerritory) {
+        if (
+          matchResult.insidePolygon &&
+          territoryNumber !== null &&
+          matchedTerritory.number !== territoryNumber
+        ) {
+          matchWarnings.push({
+            kind: 'block_prefix_mismatch',
+            severity: 'warning',
+            message: `Manzana ${code} cayó geográficamente dentro de ${matchedTerritory.name} (el prefijo "${territoryNumber}" no coincide con el N° ${matchedTerritory.number}).`,
+            details: `Se vinculó a ${matchedTerritory.name} por su ubicación real en el mapa.`,
+          });
+        } else if (!matchResult.insidePolygon && matchResult.distanceMeters > 50) {
+          matchWarnings.push({
+            kind: 'block_outside_territory',
+            severity: matchResult.distanceMeters > 300 ? 'error' : 'warning',
+            message: `Manzana ${code} quedó fuera de ${matchedTerritory.name} (a ${formatDistanceLabel(matchResult.distanceMeters)} del borde).`,
+            details: 'Puede faltar el polígono de su territorio en el Archivo 1 o tener un número incorrecto.',
+          });
+        }
+      }
 
       const territoryId = matchedTerritory ? matchedTerritory.id : 'terr-1';
 
@@ -343,13 +593,13 @@ export function parseBlocksAndHousesKml(
       if (parsedPts.length === 0) return;
 
       const [lat, lng] = parsedPts[0];
-      const matchedTerritory = matchTerritoryForFeature(
+      const matchResult = matchTerritoryForFeature(
         [lat, lng],
         null,
         folderTerritoryNumber,
         territories
       );
-      const territoryId = matchedTerritory ? matchedTerritory.id : 'terr-1';
+      const territoryId = matchResult.territory ? matchResult.territory.id : 'terr-1';
 
       const combinedText = `${rawName} ${rawDesc}`.toLowerCase();
       const isNoVisitar = combinedText.includes('no visitar') || combinedText.includes('no tocar');
@@ -411,10 +661,16 @@ export function parseBlocksAndHousesKml(
     return { ...t, type };
   });
 
+  // Agregar errores por códigos duplicados sin repetir block_outside_territory ya emitidos
+  const duplicateBlockWarnings = validateImportedMaps(updatedTerritories, blocks).filter(
+    (w) => w.kind === 'duplicate_block_code'
+  );
+
   return {
     blocks,
     ruralAndAlertPoints: linkedPoints,
     updatedTerritories,
+    warnings: [...duplicateBlockWarnings, ...matchWarnings],
   };
 }
 

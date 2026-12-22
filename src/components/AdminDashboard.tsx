@@ -54,11 +54,12 @@ import {
   TerritoryAssignee,
 } from '../types/territory';
 import {
+  analyzeTerritoriesKml,
   downloadKmlFile,
   exportMapsToGoogleKml,
   extractKmlTextFromFile,
+  KmlImportWarning,
   parseBlocksAndHousesKml,
-  parseTerritoriesKml,
 } from '../services/kmlImporter';
 import {
   buildOverdueReminderWhatsAppMessage,
@@ -291,6 +292,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     useState<boolean>(true);
   const [hasUploadedFile2, setHasUploadedFile2] = useState<boolean>(false);
   const [importStatusMsg, setImportStatusMsg] = useState<string>('');
+  const [file1Warnings, setFile1Warnings] = useState<KmlImportWarning[]>([]);
+  const [file2Warnings, setFile2Warnings] = useState<KmlImportWarning[]>([]);
+  const importWarnings = useMemo(
+    () => [...file1Warnings, ...file2Warnings],
+    [file1Warnings, file2Warnings]
+  );
 
   // Estados de Ajustes
   const [congNameEdit, setCongNameEdit] = useState<string>(db.congregationName);
@@ -969,13 +976,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       setFile1Name(file.name);
       const kmlText = await extractKmlTextFromFile(file);
-      const territories = parseTerritoriesKml(kmlText);
+      const { territories, warnings } = analyzeTerritoriesKml(kmlText);
       setParsedTerritoriesPreview(territories);
+      setParsedBlocksPreview([]);
+      setParsedPointsPreview([]);
+      setFile1Warnings(warnings);
+      setFile2Warnings([]);
       setHasUploadedFile2(false);
+      const warnSuffix =
+        warnings.length > 0
+          ? ` (⚠️ ${warnings.length} advertencia(s) detectada(s))`
+          : '';
       setImportStatusMsg(
-        `✅ Archivo 1 leído: ${territories.length} territorio(s). Ahora suba el Archivo 2 (Manzanas / Casas).`
+        `✅ Archivo 1 leído: ${territories.length} territorio(s). Ahora suba el Archivo 2 (Manzanas / Casas).${warnSuffix}`
       );
     } catch (err) {
+      setFile1Warnings([]);
       setImportStatusMsg(
         `❌ Error leyendo Archivo 1: ${
           err instanceof Error ? err.message : 'Formato inválido'
@@ -995,17 +1011,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ? parsedTerritoriesPreview
           : db.territories;
 
-      const { blocks, ruralAndAlertPoints, updatedTerritories } =
+      const { blocks, ruralAndAlertPoints, updatedTerritories, warnings } =
         parseBlocksAndHousesKml(kmlText, baseTerritories);
 
       setParsedTerritoriesPreview(updatedTerritories);
       setParsedBlocksPreview(blocks);
       setParsedPointsPreview(ruralAndAlertPoints);
+      setFile2Warnings(warnings);
       setHasUploadedFile2(true);
+      const warnSuffix =
+        warnings.length > 0
+          ? ` (⚠️ ${warnings.length} advertencia(s) detectada(s))`
+          : '';
       setImportStatusMsg(
-        `✅ Archivo 2 vinculado: ${blocks.length} manzanas y ${ruralAndAlertPoints.length} casas/puntos unidos a los territorios.`
+        `✅ Archivo 2 vinculado: ${blocks.length} manzanas y ${ruralAndAlertPoints.length} casas/puntos unidos a los territorios.${warnSuffix}`
       );
     } catch (err) {
+      setFile2Warnings([]);
       setImportStatusMsg(
         `❌ Error leyendo Archivo 2: ${
           err instanceof Error ? err.message : 'Formato inválido'
@@ -1023,20 +1045,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const kml1 = await res1.text();
       const kml2 = await res2.text();
 
-      const territories = parseTerritoriesKml(kml1);
-      const { blocks, ruralAndAlertPoints, updatedTerritories } =
-        parseBlocksAndHousesKml(kml2, territories);
+      const { territories, warnings: w1 } = analyzeTerritoriesKml(kml1);
+      const {
+        blocks,
+        ruralAndAlertPoints,
+        updatedTerritories,
+        warnings: w2,
+      } = parseBlocksAndHousesKml(kml2, territories);
 
       setFile1Name('archivo1_territorios_ejemplo.kml');
       setFile2Name('archivo2_manzanas_y_casas_ejemplo.kml');
       setParsedTerritoriesPreview(updatedTerritories);
       setParsedBlocksPreview(blocks);
       setParsedPointsPreview(ruralAndAlertPoints);
+      setFile1Warnings(w1);
+      setFile2Warnings(w2);
       setHasUploadedFile2(true);
       setImportStatusMsg(
         `✅ Prueba de 2 archivos lista: ${updatedTerritories.length} territorios del Archivo 1 unidos con ${blocks.length} manzanas y ${ruralAndAlertPoints.length} casas rurales del Archivo 2.`
       );
     } catch {
+      setFile1Warnings([]);
+      setFile2Warnings([]);
       setImportStatusMsg('Error cargando los archivos de ejemplo.');
     }
   };
@@ -1048,6 +1078,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     ) {
       return;
     }
+    if (importWarnings.length > 0) {
+      const errorCount = importWarnings.filter(
+        (w) => w.severity === 'error'
+      ).length;
+      const warnCount = importWarnings.length - errorCount;
+      const summary = [
+        errorCount > 0 ? `${errorCount} error(es)` : null,
+        warnCount > 0 ? `${warnCount} advertencia(s)` : null,
+      ]
+        .filter(Boolean)
+        .join(' y ');
+      const proceed = window.confirm(
+        `Se detectaron ${summary} en los archivos KML.\n\nRevisa la lista de alertas antes de guardar. ¿Deseas importar estos mapas de todas formas?`
+      );
+      if (!proceed) return;
+    }
     onImportMapsData(
       parsedTerritoriesPreview,
       parsedBlocksPreview,
@@ -1058,6 +1104,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setParsedTerritoriesPreview([]);
     setParsedBlocksPreview([]);
     setParsedPointsPreview([]);
+    setFile1Warnings([]);
+    setFile2Warnings([]);
     setFile1Name('');
     setFile2Name('');
     setHasUploadedFile2(false);
@@ -3947,6 +3995,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {importStatusMsg}
             </div>
           )}
+
+          {importWarnings.length > 0 && (() => {
+            const hasErrors = importWarnings.some((w) => w.severity === 'error');
+            const visibleWarnings = importWarnings.slice(0, 12);
+            const remaining = importWarnings.length - visibleWarnings.length;
+            return (
+              <div
+                className={`p-4 rounded-xl border-2 space-y-2 ${
+                  hasErrors
+                    ? 'bg-red-50 border-red-400 text-red-950'
+                    : 'bg-amber-50 border-amber-400 text-amber-950'
+                }`}
+              >
+                <div className="font-black text-sm flex items-center gap-2">
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 ${
+                      hasErrors ? 'text-red-600' : 'text-amber-600'
+                    }`}
+                  />
+                  <span>
+                    Se detectaron {importWarnings.length} problema(s) en los archivos KML
+                  </span>
+                </div>
+                <ul className="space-y-1.5 text-xs font-semibold list-disc pl-5">
+                  {visibleWarnings.map((w, idx) => (
+                    <li key={`${w.kind}-${idx}`}>
+                      <span>{w.message}</span>
+                      {w.details && (
+                        <span className="block font-normal opacity-85">
+                          {w.details}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {remaining > 0 && (
+                  <p className="text-xs font-bold opacity-85">
+                    … y {remaining} aviso(s) más.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           {(parsedTerritoriesPreview.length > 0 ||
             parsedBlocksPreview.length > 0) && (

@@ -27,9 +27,10 @@ import {
   Territory,
 } from '../types/territory';
 import {
+  analyzeTerritoriesKml,
   extractKmlTextFromFile,
+  KmlImportWarning,
   parseBlocksAndHousesKml,
-  parseTerritoriesKml,
 } from '../services/kmlImporter';
 import {
   CONGREGATION_STATE_SQL,
@@ -84,6 +85,9 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [housePoints, setHousePoints] = useState<HousePoint[]>([]);
   const [mapImportMsg, setMapImportMsg] = useState<string>('');
+  const [file1Warnings, setFile1Warnings] = useState<KmlImportWarning[]>([]);
+  const [file2Warnings, setFile2Warnings] = useState<KmlImportWarning[]>([]);
+  const importWarnings = [...file1Warnings, ...file2Warnings];
 
   // Paso 3: Conductores, PINs y Permisos de Administrador
   const [conductors, setConductors] = useState<ConductorUser[]>([]);
@@ -191,12 +195,21 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
     try {
       setFile1Name(file.name);
       const kmlText = await extractKmlTextFromFile(file);
-      const parsedTerrs = parseTerritoriesKml(kmlText);
+      const { territories: parsedTerrs, warnings } = analyzeTerritoriesKml(kmlText);
       setTerritories(parsedTerrs);
+      setBlocks([]);
+      setHousePoints([]);
+      setFile1Warnings(warnings);
+      setFile2Warnings([]);
+      const warnSuffix =
+        warnings.length > 0
+          ? ` (⚠️ ${warnings.length} advertencia(s) detectada(s))`
+          : '';
       setMapImportMsg(
-        `✅ Archivo 1 cargado: ${parsedTerrs.length} territorio(s) detectado(s). Ahora suba el Archivo 2 (Manzanas / Casas).`
+        `✅ Archivo 1 cargado: ${parsedTerrs.length} territorio(s) detectado(s). Ahora suba el Archivo 2 (Manzanas / Casas).${warnSuffix}`
       );
     } catch (err) {
+      setFile1Warnings([]);
       setMapImportMsg(
         `❌ Error al leer el Archivo 1: ${
           err instanceof Error ? err.message : 'Archivo inválido'
@@ -216,14 +229,21 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
         blocks: parsedBlocks,
         ruralAndAlertPoints,
         updatedTerritories,
+        warnings,
       } = parseBlocksAndHousesKml(kmlText, territories);
       setTerritories(updatedTerritories);
       setBlocks(parsedBlocks);
       setHousePoints(ruralAndAlertPoints);
+      setFile2Warnings(warnings);
+      const warnSuffix =
+        warnings.length > 0
+          ? ` (⚠️ ${warnings.length} advertencia(s) detectada(s))`
+          : '';
       setMapImportMsg(
-        `✅ Archivo 2 vinculado: ${parsedBlocks.length} manzanas (1A, 1B...) y ${ruralAndAlertPoints.length} casas rurales unidas automáticamente a sus territorios.`
+        `✅ Archivo 2 vinculado: ${parsedBlocks.length} manzanas (1A, 1B...) y ${ruralAndAlertPoints.length} casas rurales unidas automáticamente a sus territorios.${warnSuffix}`
       );
     } catch (err) {
+      setFile2Warnings([]);
       setMapImportMsg(
         `❌ Error al leer el Archivo 2: ${
           err instanceof Error ? err.message : 'Archivo inválido'
@@ -242,11 +262,12 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
       const kml1 = await res1.text();
       const kml2 = await res2.text();
 
-      const parsedTerrs = parseTerritoriesKml(kml1);
+      const { territories: parsedTerrs, warnings: w1 } = analyzeTerritoriesKml(kml1);
       const {
         blocks: parsedBlocks,
         ruralAndAlertPoints,
         updatedTerritories,
+        warnings: w2,
       } = parseBlocksAndHousesKml(kml2, parsedTerrs);
 
       setFile1Name('archivo1_territorios_ejemplo.kml');
@@ -254,10 +275,14 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
       setTerritories(updatedTerritories);
       setBlocks(parsedBlocks);
       setHousePoints(ruralAndAlertPoints);
+      setFile1Warnings(w1);
+      setFile2Warnings(w2);
       setMapImportMsg(
         `✅ Mapas de ejemplo cargados (${updatedTerritories.length} territorios, ${parsedBlocks.length} manzanas y ${ruralAndAlertPoints.length} casas rurales). Podrás reemplazarlos en cualquier momento desde el panel Admin.`
       );
     } catch {
+      setFile1Warnings([]);
+      setFile2Warnings([]);
       setMapImportMsg('No se pudieron cargar los KML de ejemplo.');
     }
   };
@@ -711,6 +736,42 @@ export const StartupWizard: React.FC<StartupWizardProps> = ({
                   {mapImportMsg}
                 </div>
               )}
+
+              {importWarnings.length > 0 && (() => {
+                const hasErrors = importWarnings.some((w) => w.severity === 'error');
+                const visibleWarnings = importWarnings.slice(0, 12);
+                const remaining = importWarnings.length - visibleWarnings.length;
+                return (
+                  <div
+                    className={`p-3.5 rounded-xl border-2 space-y-2 ${
+                      hasErrors
+                        ? 'bg-red-50 border-red-400 text-red-950'
+                        : 'bg-amber-50 border-amber-400 text-amber-950'
+                    }`}
+                  >
+                    <div className="font-black text-xs sm:text-sm">
+                      ⚠️ Se detectaron {importWarnings.length} problema(s) en los archivos KML
+                    </div>
+                    <ul className="space-y-1 text-xs font-semibold list-disc pl-5">
+                      {visibleWarnings.map((w, idx) => (
+                        <li key={`${w.kind}-${idx}`}>
+                          <span>{w.message}</span>
+                          {w.details && (
+                            <span className="block font-normal opacity-85">
+                              {w.details}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    {remaining > 0 && (
+                      <p className="text-xs font-bold opacity-85">
+                        … y {remaining} aviso(s) más.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               {territories.length > 0 && (
                 <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-4 space-y-2">
