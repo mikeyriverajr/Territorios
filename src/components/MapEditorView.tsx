@@ -6,6 +6,7 @@ import {
   Edit3,
   Home,
   Layers,
+  List,
   Magnet,
   MapPin,
   Maximize2,
@@ -140,6 +141,13 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
   const [mapStyle, setMapStyle] = useState<'satelite' | 'calles'>('satelite');
   const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
+  const [isFullscreenDetailsOpen, setIsFullscreenDetailsOpen] =
+    useState<boolean>(false);
+  const [isFullscreenListOpen, setIsFullscreenListOpen] =
+    useState<boolean>(false);
+  const [fullscreenListTab, setFullscreenListTab] = useState<'blocks' | 'rural'>(
+    'blocks'
+  );
   const [mode, setMode] = useState<EditorMode>('edit_territory');
   const [isPlacingPoints, setIsPlacingPoints] = useState<boolean>(false);
   const [vertexTool, setVertexTool] = useState<VertexTool>('mover_esquinas');
@@ -229,6 +237,12 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   const vertexToolRef = useRef<VertexTool>(vertexTool);
   const snapEnabledRef = useRef<boolean>(snapEnabled);
   const isMapFullscreenRef = useRef<boolean>(isMapFullscreen);
+  const isFullscreenDetailsOpenRef = useRef<boolean>(isFullscreenDetailsOpen);
+  const isFullscreenListOpenRef = useRef<boolean>(isFullscreenListOpen);
+  const prevIsPlacingPointsRef = useRef<boolean>(isPlacingPoints);
+  const fullscreenRuralLabelInputRef = useRef<HTMLInputElement | null>(null);
+  const newRuralPinCoordsRef = useRef<LatLngTuple | null>(newRuralPinCoords);
+  const selectedRuralHouseIdRef = useRef<string | null>(selectedRuralHouseId);
   const altPressedRef = useRef<boolean>(false);
   const draftPolygonRef = useRef<LatLngTuple[]>(draftPolygon);
   const selectedBlockIdRef = useRef<string>(selectedBlockId);
@@ -240,6 +254,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   vertexToolRef.current = vertexTool;
   snapEnabledRef.current = snapEnabled;
   isMapFullscreenRef.current = isMapFullscreen;
+  isFullscreenDetailsOpenRef.current = isFullscreenDetailsOpen;
+  isFullscreenListOpenRef.current = isFullscreenListOpen;
+  newRuralPinCoordsRef.current = newRuralPinCoords;
+  selectedRuralHouseIdRef.current = selectedRuralHouseId;
   draftPolygonRef.current = draftPolygon;
   selectedBlockIdRef.current = selectedBlockId;
   isDirtyRef.current = isDirty;
@@ -722,6 +740,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       draftPolygonRef.current = box;
       setHistory({ stack: [box], index: 0 });
       setIsDirty(true);
+      if (isMapFullscreenRef.current) {
+        setIsFullscreenDetailsOpen(true);
+        setIsFullscreenListOpen(false);
+      }
       showToast(
         `🧱 Caja inicial para Manzana ${nextCode}. Ajusta sus esquinas y pulsa Guardar.`
       );
@@ -775,6 +797,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     clearPreviewGraphics();
     setIsPlacingPoints(false);
     commitPolygonEdit(box);
+    if (isMapFullscreenRef.current) {
+      setIsFullscreenDetailsOpen(true);
+      setIsFullscreenListOpen(false);
+    }
     showToast(
       '📐 Rectángulo base colocado. Arrastra las esquinas amarillas y pulsa Guardar.'
     );
@@ -810,6 +836,8 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     setNewRuralPinCoords(null);
     setRuralLabelDraft('');
     setRuralNotesDraft('');
+    setIsFullscreenDetailsOpen(false);
+    setIsFullscreenListOpen(false);
     setMode('manage_rural_houses');
     showToast(
       `🏡 Marcando casas rurales en ${target.name}. Toca el mapa para ubicar una casa.`
@@ -921,13 +949,45 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
   }, [isMapFullscreen]);
 
   useEffect(() => {
-    if (!isMapFullscreen) return;
+    if (!isMapFullscreen) {
+      setIsFullscreenDetailsOpen(false);
+      setIsFullscreenListOpen(false);
+      return;
+    }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
     };
   }, [isMapFullscreen]);
+
+  useEffect(() => {
+    const wasPlacing = prevIsPlacingPointsRef.current;
+    prevIsPlacingPointsRef.current = isPlacingPoints;
+    if (isPlacingPoints) {
+      setIsFullscreenDetailsOpen(false);
+      setIsFullscreenListOpen(false);
+      return;
+    }
+    if (
+      wasPlacing &&
+      isMapFullscreen &&
+      draftPolygon.length >= 3 &&
+      mode !== 'manage_rural_houses'
+    ) {
+      setIsFullscreenDetailsOpen(true);
+      setIsFullscreenListOpen(false);
+    }
+  }, [isPlacingPoints, draftPolygon.length, isMapFullscreen, mode]);
+
+  useEffect(() => {
+    if (isMapFullscreen && newRuralPinCoords) {
+      const rafId = requestAnimationFrame(() => {
+        fullscreenRuralLabelInputRef.current?.focus();
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [isMapFullscreen, newRuralPinCoords]);
 
   // Responder a solicitudes externas desde otras pestañas (ej. Territorios -> "Editar" o "+ Dibujar Manzana")
   useEffect(() => {
@@ -1105,6 +1165,11 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           roundCoord(e.latlng.lat),
           roundCoord(e.latlng.lng),
         ];
+        setIsFullscreenListOpen(false);
+        if (newRuralPinCoordsRef.current !== null) {
+          setNewRuralPinCoords(coords);
+          return;
+        }
         setSelectedRuralHouseId(null);
         setNewRuralPinCoords(coords);
         setRuralLabelDraft('');
@@ -1239,13 +1304,59 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
         altPressedRef.current = true;
       }
       const target = e.target as HTMLElement | null;
-      if (
+      const isEditableTarget = Boolean(
         target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      if (e.key === 'Escape') {
+        if (isFullscreenListOpenRef.current) {
+          e.preventDefault();
+          setIsFullscreenListOpen(false);
+          return;
+        }
+        if (
+          modeRef.current === 'manage_rural_houses' &&
+          (newRuralPinCoordsRef.current || selectedRuralHouseIdRef.current)
+        ) {
+          e.preventDefault();
+          setNewRuralPinCoords(null);
+          setSelectedRuralHouseId(null);
+          setRuralLabelDraft('');
+          setRuralNotesDraft('');
+          return;
+        }
+        if (isMapFullscreenRef.current && isFullscreenDetailsOpenRef.current) {
+          e.preventDefault();
+          setIsFullscreenDetailsOpen(false);
+          return;
+        }
+        if (isEditableTarget) {
+          return;
+        }
+        if (
+          modeRef.current === 'draw_territory' ||
+          modeRef.current === 'draw_block'
+        ) {
+          e.preventDefault();
+          keyboardHandlersRef.current.cancelDraw();
+        } else if (isPlacingPointsRef.current) {
+          e.preventDefault();
+          keyboardHandlersRef.current.undo();
+        } else if (vertexToolRef.current !== 'mover_esquinas') {
+          e.preventDefault();
+          keyboardHandlersRef.current.setMoveTool();
+        } else if (isMapFullscreenRef.current) {
+          e.preventDefault();
+          setIsMapFullscreen(false);
+        }
+        return;
+      }
+
+      if (isEditableTarget) {
         return;
       }
 
@@ -1276,24 +1387,6 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
         e.preventDefault();
         keyboardHandlersRef.current.closeShape();
         return;
-      }
-      if (e.key === 'Escape') {
-        if (
-          modeRef.current === 'draw_territory' ||
-          modeRef.current === 'draw_block'
-        ) {
-          e.preventDefault();
-          keyboardHandlersRef.current.cancelDraw();
-        } else if (isPlacingPointsRef.current) {
-          e.preventDefault();
-          keyboardHandlersRef.current.undo();
-        } else if (vertexToolRef.current !== 'mover_esquinas') {
-          e.preventDefault();
-          keyboardHandlersRef.current.setMoveTool();
-        } else if (isMapFullscreenRef.current) {
-          e.preventDefault();
-          setIsMapFullscreen(false);
-        }
       }
     };
 
@@ -1358,6 +1451,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           if (!confirmLeaveDirtyIfNeeded()) return;
           setMode('edit_territory');
           setSelectedTerritoryId(t.id);
+          if (isMapFullscreenRef.current) {
+            setIsFullscreenDetailsOpen(true);
+            setIsFullscreenListOpen(false);
+          }
         });
       }
 
@@ -1403,6 +1500,10 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
           if (!confirmLeaveDirtyIfNeeded()) return;
           setMode('edit_block');
           setSelectedBlockId(b.id);
+          if (isMapFullscreenRef.current) {
+            setIsFullscreenDetailsOpen(true);
+            setIsFullscreenListOpen(false);
+          }
         });
       }
 
@@ -1477,6 +1578,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
         m.on('click', (e: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(e);
+          setIsFullscreenListOpen(false);
           setNewRuralPinCoords(null);
           setSelectedRuralHouseId(hp.id);
           setRuralLabelDraft(hp.label);
@@ -1927,8 +2029,62 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     };
   };
 
+  const handleSelectTerritoryChange = (nextId: string) => {
+    if (nextId === selectedTerritoryId) return;
+    if (!confirmLeaveDirtyIfNeeded()) return;
+    clearPreviewGraphics();
+    setIsPlacingPoints(false);
+    setSelectedRuralHouseId(null);
+    setNewRuralPinCoords(null);
+    setRuralLabelDraft('');
+    setRuralNotesDraft('');
+    setIsFullscreenDetailsOpen(false);
+    setIsFullscreenListOpen(false);
+    const nextTerr = sortedTerritories.find((t) => t.id === nextId);
+    if (
+      mode === 'manage_rural_houses' &&
+      (nextTerr?.type === 'rural' || nextTerr?.type === 'mixto')
+    ) {
+      setMode('manage_rural_houses');
+    } else {
+      setMode('edit_territory');
+    }
+    setSelectedTerritoryId(nextId);
+    const firstBlock = blocks
+      .filter((b) => b.territoryId === nextId)
+      .sort((a, b) => compareBlockCodes(a.code, b.code))[0];
+    setSelectedBlockId(firstBlock?.id || '');
+  };
+
+  const handleCodeOrNumberChange = (nextVal: string) => {
+    if (isEditingBlock) {
+      if (isDefaultBlockName(draftName, draftCodeOrNumber)) {
+        const clean = nextVal.trim().toUpperCase();
+        setDraftName(clean ? `Manzana ${clean}` : '');
+      }
+    } else {
+      const prevNum = parseInt(draftCodeOrNumber.trim(), 10);
+      const nextNum = parseInt(nextVal.trim(), 10);
+      if (
+        isDefaultTerritoryName(
+          draftName,
+          Number.isFinite(prevNum) ? prevNum : 0
+        )
+      ) {
+        setDraftName(
+          Number.isFinite(nextNum) && nextNum > 0
+            ? `Territorio ${nextNum}`
+            : ''
+        );
+      }
+    }
+    setDraftCodeOrNumber(nextVal);
+    setIsDirty(true);
+  };
+
   const handleSaveCurrentChanges = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (mode === 'manage_rural_houses') return;
     const res = validateAndBuildSavePayload();
     if (!res) return;
 
@@ -2000,6 +2156,9 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
       setIsDirty(false);
       showToast(`✅ Manzana "${res.block.code}" guardada.`);
     }
+    if (isMapFullscreenRef.current) {
+      setIsFullscreenDetailsOpen(false);
+    }
   };
 
   const handleSaveTerritoryAndDrawBlocks = () => {
@@ -2046,12 +2205,17 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     showToast(`✅ Casa rural "${label}" agregada.`);
   };
 
-  const handleSaveEditedRuralHouse = () => {
+  const handleSaveEditedRuralHouse = (closeAfter = false) => {
     if (!selectedRuralHouse || !onEditHousePoint) return;
     onEditHousePoint(selectedRuralHouse.id, {
       label: ruralLabelDraft.trim() || selectedRuralHouse.label,
       notes: ruralNotesDraft,
     });
+    if (closeAfter) {
+      setSelectedRuralHouseId(null);
+      setRuralLabelDraft('');
+      setRuralNotesDraft('');
+    }
     showToast('✅ Cambios guardados en la casa rural.');
   };
 
@@ -2101,6 +2265,8 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
     clearPreviewGraphics();
     setMode('draw_block');
     setIsPlacingPoints(true);
+    setIsFullscreenDetailsOpen(false);
+    setIsFullscreenListOpen(false);
     setVertexTool('mover_esquinas');
     setDraftParentTerritoryId(parentTerr.id);
     setDraftCodeOrNumber(nextCode);
@@ -2452,33 +2618,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
 
                 <select
                   value={selectedTerritoryId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    if (nextId === selectedTerritoryId) return;
-                    if (!confirmLeaveDirtyIfNeeded()) return;
-                    clearPreviewGraphics();
-                    setIsPlacingPoints(false);
-                    setSelectedRuralHouseId(null);
-                    setNewRuralPinCoords(null);
-                    setRuralLabelDraft('');
-                    setRuralNotesDraft('');
-                    const nextTerr = sortedTerritories.find(
-                      (t) => t.id === nextId
-                    );
-                    if (
-                      mode === 'manage_rural_houses' &&
-                      (nextTerr?.type === 'rural' || nextTerr?.type === 'mixto')
-                    ) {
-                      setMode('manage_rural_houses');
-                    } else {
-                      setMode('edit_territory');
-                    }
-                    setSelectedTerritoryId(nextId);
-                    const firstBlock = blocks
-                      .filter((b) => b.territoryId === nextId)
-                      .sort((a, b) => compareBlockCodes(a.code, b.code))[0];
-                    setSelectedBlockId(firstBlock?.id || '');
-                  }}
+                  onChange={(e) => handleSelectTerritoryChange(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white font-bold text-sm"
                 >
                   {territoryFilterQuery.trim() &&
@@ -2779,9 +2919,16 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                   </div>
                   <input
                     type="text"
-                    autoFocus
+                    autoFocus={!isMapFullscreen}
                     value={ruralLabelDraft}
                     onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleSaveNewRuralHouse();
+                      }
+                    }}
                     placeholder={`Ej. Tranquera roja (o Casa Rural #${
                       ruralHousesOfSelectedTerritory.length + 1
                     })`}
@@ -2791,6 +2938,13 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                     type="text"
                     value={ruralNotesDraft}
                     onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleSaveNewRuralHouse();
+                      }
+                    }}
                     placeholder="Nota / referencia opcional..."
                     className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
                   />
@@ -2843,19 +2997,33 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                     type="text"
                     value={ruralLabelDraft}
                     onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleSaveEditedRuralHouse();
+                      }
+                    }}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold"
                   />
                   <input
                     type="text"
                     value={ruralNotesDraft}
                     onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleSaveEditedRuralHouse();
+                      }
+                    }}
                     placeholder="Nota / referencia opcional..."
                     className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
                   />
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      onClick={handleSaveEditedRuralHouse}
+                      onClick={() => handleSaveEditedRuralHouse()}
                       className="flex-1 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-black text-xs cursor-pointer"
                     >
                       Guardar cambios
@@ -3017,32 +3185,7 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                     <input
                       type="text"
                       value={draftCodeOrNumber}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        if (isEditingBlock) {
-                          if (isDefaultBlockName(draftName, draftCodeOrNumber)) {
-                            const clean = nextVal.trim().toUpperCase();
-                            setDraftName(clean ? `Manzana ${clean}` : '');
-                          }
-                        } else {
-                          const prevNum = parseInt(draftCodeOrNumber.trim(), 10);
-                          const nextNum = parseInt(nextVal.trim(), 10);
-                          if (
-                            isDefaultTerritoryName(
-                              draftName,
-                              Number.isFinite(prevNum) ? prevNum : 0
-                            )
-                          ) {
-                            setDraftName(
-                              Number.isFinite(nextNum) && nextNum > 0
-                                ? `Territorio ${nextNum}`
-                                : ''
-                            );
-                          }
-                        }
-                        setDraftCodeOrNumber(nextVal);
-                        setIsDirty(true);
-                      }}
+                      onChange={(e) => handleCodeOrNumberChange(e.target.value)}
                       placeholder={isEditingBlock ? '1A' : '1'}
                       className="w-full px-2.5 py-2 rounded-lg border border-slate-300 font-black text-sm text-center"
                     />
@@ -3391,165 +3534,295 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
             className="w-full h-full z-0 bg-slate-900"
           />
 
-          {/* Barra flotante rápida de herramienta dentro del mapa */}
-          {showInspectorForm && (
-            <div className="absolute top-3 right-3 left-12 sm:left-auto z-[1000] flex flex-wrap items-center justify-end gap-1 bg-slate-900/90 backdrop-blur-xs p-1.5 rounded-xl border border-white/20 shadow-lg">
-              {isPlacingPoints ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={!canUndo}
-                    onClick={handleUndoPolygon}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          {/* Área superior flotante: selector/modos en pantalla completa + herramientas rápidas */}
+          <div className="absolute top-3 left-14 right-3 z-[1000] flex flex-wrap items-start justify-between gap-2 pointer-events-none">
+            {isMapFullscreen && (
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-slate-900/90 backdrop-blur-xs p-1.5 rounded-xl border border-white/20 shadow-lg max-w-full">
+                {sortedTerritories.length > 0 && mode !== 'draw_territory' && (
+                  <select
+                    value={selectedTerritoryId}
+                    onChange={(e) =>
+                      handleSelectTerritoryChange(e.target.value)
+                    }
+                    aria-label="Seleccionar territorio"
+                    className="max-w-[165px] sm:max-w-[210px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-white/20 text-[11px] font-bold cursor-pointer truncate"
                   >
-                    ↩️ Deshacer
-                  </button>
+                    {sortedTerritories.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        #{t.number} — {t.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <button
+                  type="button"
+                  disabled={sortedTerritories.length === 0}
+                  onClick={() =>
+                    startDrawBlock(selectedTerritory || sortedTerritories[0])
+                  }
+                  className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                  title="Dibujar nueva manzana"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Manzana</span>
+                </button>
+
+                {onAddHousePoint && (
                   <button
                     type="button"
-                    onClick={() => setSnapEnabled((s) => !s)}
-                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                      snapEnabled
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'text-white hover:bg-white/10'
+                    disabled={!selectedTerritory}
+                    onClick={() => startManageRuralHouses(selectedTerritory)}
+                    className={`px-2 py-1 rounded-lg font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      mode === 'manage_rural_houses'
+                        ? 'bg-indigo-500 text-white ring-1 ring-white'
+                        : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                     }`}
+                    title="Marcar o editar casas rurales"
                   >
-                    🧲 Imán
+                    <span>🏡 Casas ({ruralHousesOfSelectedTerritory.length})</span>
                   </button>
-                  {draftPolygon.length >= 3 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearPreviewGraphics();
-                          setIsPlacingPoints(false);
-                        }}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-amber-400 text-slate-950 cursor-pointer"
-                      >
-                        ✏️ Ajustar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSaveCurrentChanges()}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-500 text-white cursor-pointer"
-                      >
-                        ✓ Guardar
-                      </button>
-                      {mode === 'draw_block' && (
-                        <button
-                          type="button"
-                          onClick={handleSaveBlockAndDrawAnother}
-                          className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-blue-500 text-white cursor-pointer"
-                        >
-                          + Otra
-                        </button>
-                      )}
-                    </>
-                  )}
-                  {isDrawingNew && (
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => startDrawTerritory()}
+                  className="px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                  title="Dibujar nuevo territorio"
+                >
+                  <PenTool className="w-3 h-3" />
+                  <span>Terr.</span>
+                </button>
+
+                {selectedTerritory &&
+                  mode !== 'edit_territory' &&
+                  !isDrawingNew && (
                     <button
                       type="button"
-                      onClick={handleCancelDrawing}
-                      className="px-2 py-1 rounded-lg text-[11px] font-extrabold text-red-300 hover:bg-red-500/20 cursor-pointer"
+                      onClick={() => {
+                        if (!confirmLeaveDirtyIfNeeded()) return;
+                        clearPreviewGraphics();
+                        setIsPlacingPoints(false);
+                        setNewRuralPinCoords(null);
+                        setSelectedRuralHouseId(null);
+                        setIsFullscreenListOpen(false);
+                        setMode('edit_territory');
+                      }}
+                      className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-[11px] cursor-pointer"
+                      title="Editar borde del territorio"
                     >
-                      ✕
+                      ✏️ Borde
                     </button>
                   )}
-                </>
-              ) : (
-                <>
+
+                {mode !== 'manage_rural_houses' && (
                   <button
                     type="button"
-                    onClick={() => setVertexTool('mover_esquinas')}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                      vertexTool === 'mover_esquinas'
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'text-white hover:bg-white/10'
+                    onClick={() => setShowHousePoints((v) => !v)}
+                    title="Mostrar u ocultar pines de casas anotadas como referencia"
+                    className={`px-2 py-1 rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer border ${
+                      showHousePoints
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-white/15'
                     }`}
                   >
-                    Mover
+                    <Home className="w-3 h-3" />
+                    <span className="hidden sm:inline">Ref.</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setVertexTool('agregar_esquina')}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                      vertexTool === 'agregar_esquina'
-                        ? 'bg-blue-500 text-white'
-                        : 'text-white hover:bg-white/10'
-                    }`}
-                  >
-                    + Añadir
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVertexTool('borrar_esquina')}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                      vertexTool === 'borrar_esquina'
-                        ? 'bg-red-600 text-white'
-                        : 'text-white hover:bg-white/10'
-                    }`}
-                  >
-                    Quitar
-                  </button>
-                  <span className="w-px h-4 bg-white/20 mx-0.5" />
-                  <button
-                    type="button"
-                    onClick={() => setSnapEnabled((s) => !s)}
-                    title="Imán a esquinas vecinas"
-                    className={`px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                      snapEnabled
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'text-white hover:bg-white/10'
-                    }`}
-                  >
-                    🧲
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canUndo}
-                    onClick={handleUndoPolygon}
-                    title="Deshacer"
-                    className="px-1.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    ↩️
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canRedo}
-                    onClick={handleRedoPolygon}
-                    title="Rehacer"
-                    className="px-1.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    ↪️
-                  </button>
-                  {(isDirty || isDrawingNew) && draftPolygon.length >= 3 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handleSaveCurrentChanges()}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-500 hover:bg-emerald-400 text-white cursor-pointer"
-                      >
-                        💾 Guardar
-                      </button>
-                      {mode === 'draw_block' && (
+                )}
+              </div>
+            )}
+
+            {showInspectorForm ? (
+              <div className="pointer-events-auto ml-auto flex flex-wrap items-center justify-end gap-1 bg-slate-900/90 backdrop-blur-xs p-1.5 rounded-xl border border-white/20 shadow-lg">
+                {isPlacingPoints ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!canUndo}
+                      onClick={handleUndoPolygon}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      ↩️ Deshacer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSnapEnabled((s) => !s)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        snapEnabled
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      🧲 Imán
+                    </button>
+                    {draftPolygon.length >= 3 && (
+                      <>
                         <button
                           type="button"
-                          onClick={handleSaveBlockAndDrawAnother}
-                          className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-blue-500 hover:bg-blue-400 text-white cursor-pointer"
+                          onClick={() => {
+                            clearPreviewGraphics();
+                            setIsPlacingPoints(false);
+                          }}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-amber-400 text-slate-950 cursor-pointer"
                         >
-                          + Otra
+                          ✏️ Ajustar
                         </button>
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-            </div>
-          )}
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCurrentChanges()}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-500 text-white cursor-pointer"
+                        >
+                          ✓ Guardar
+                        </button>
+                        {mode === 'draw_block' && (
+                          <button
+                            type="button"
+                            onClick={handleSaveBlockAndDrawAnother}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-blue-500 text-white cursor-pointer"
+                          >
+                            + Otra
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {isDrawingNew && (
+                      <button
+                        type="button"
+                        onClick={handleCancelDrawing}
+                        className="px-2 py-1 rounded-lg text-[11px] font-extrabold text-red-300 hover:bg-red-500/20 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setVertexTool('mover_esquinas')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        vertexTool === 'mover_esquinas'
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      Mover
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVertexTool('agregar_esquina')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        vertexTool === 'agregar_esquina'
+                          ? 'bg-blue-500 text-white'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      + Añadir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVertexTool('borrar_esquina')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        vertexTool === 'borrar_esquina'
+                          ? 'bg-red-600 text-white'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      Quitar
+                    </button>
+                    <span className="w-px h-4 bg-white/20 mx-0.5" />
+                    <button
+                      type="button"
+                      onClick={() => setSnapEnabled((s) => !s)}
+                      title="Imán a esquinas vecinas"
+                      className={`px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        snapEnabled
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-white hover:bg-white/10'
+                      }`}
+                    >
+                      🧲
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canUndo}
+                      onClick={handleUndoPolygon}
+                      title="Deshacer"
+                      className="px-1.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      ↩️
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canRedo}
+                      onClick={handleRedoPolygon}
+                      title="Rehacer"
+                      className="px-1.5 py-1 rounded-lg text-[11px] font-extrabold text-white hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      ↪️
+                    </button>
+                    {(isDirty || isDrawingNew) && draftPolygon.length >= 3 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveCurrentChanges()}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-500 hover:bg-emerald-400 text-white cursor-pointer"
+                        >
+                          💾 Guardar
+                        </button>
+                        {mode === 'draw_block' && (
+                          <button
+                            type="button"
+                            onClick={handleSaveBlockAndDrawAnother}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-blue-500 hover:bg-blue-400 text-white cursor-pointer"
+                          >
+                            + Otra
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+
+                {isMapFullscreen && (
+                  <>
+                    <span className="w-px h-4 bg-white/20 mx-0.5" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsFullscreenDetailsOpen((prev) => {
+                          const next = !prev;
+                          if (next) setIsFullscreenListOpen(false);
+                          return next;
+                        });
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        isFullscreenDetailsOpen
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-slate-700 hover:bg-slate-600 text-white'
+                      }`}
+                      title="Abrir o cerrar datos y notas"
+                    >
+                      📝 Datos
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : (
+              isMapFullscreen &&
+              mode === 'manage_rural_houses' && (
+                <div className="pointer-events-auto ml-auto bg-slate-900/90 backdrop-blur-xs text-white px-3 py-1.5 rounded-xl border border-white/20 shadow-lg text-[11px] font-bold">
+                  🏡 Toca el mapa para marcar casa · Toca un pin para editar/mover
+                </div>
+              )
+            )}
+          </div>
 
           {/* Toast flotante visible sobre el mapa */}
           {(savedToast || errorToast) && (
             <div
-              className={`absolute top-16 left-3 right-3 sm:left-auto sm:right-3 sm:max-w-md z-[1001] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold shadow-xl flex items-center gap-2 ${
+              className={`absolute top-16 left-3 right-3 sm:left-auto sm:right-3 sm:max-w-md z-[1005] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold shadow-xl flex items-center gap-2 ${
                 errorToast
                   ? 'bg-red-600 text-white'
                   : 'bg-emerald-600 text-white'
@@ -3563,6 +3836,662 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
               <span>{errorToast || savedToast}</span>
             </div>
           )}
+
+          {/* Tarjeta flotante contextual en pantalla completa */}
+          {isMapFullscreen &&
+            mode === 'manage_rural_houses' &&
+            newRuralPinCoords && (
+              <div className="absolute bottom-14 left-2 right-2 sm:left-auto sm:right-3 sm:w-96 z-[1002] max-h-[60dvh] overflow-y-auto bg-white rounded-2xl shadow-2xl border-2 border-amber-400 p-3.5 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-black uppercase text-amber-900">
+                        + Nueva Casa Rural
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-black">
+                        #{ruralHousesOfSelectedTerritory.length + 1}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {newRuralPinCoords[0].toFixed(5)},{' '}
+                      {newRuralPinCoords[1].toFixed(5)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewRuralPinCoords(null);
+                      setRuralLabelDraft('');
+                      setRuralNotesDraft('');
+                    }}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    aria-label="Cancelar casa rural"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-amber-950 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg font-medium">
+                  Toca otro punto o arrastra el pin naranja para reubicar.
+                </p>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSaveNewRuralHouse();
+                  }}
+                  className="space-y-2"
+                >
+                  <input
+                    ref={fullscreenRuralLabelInputRef}
+                    type="text"
+                    value={ruralLabelDraft}
+                    onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    placeholder={`Ej. Tranquera roja (o Casa Rural #${
+                      ruralHousesOfSelectedTerritory.length + 1
+                    })`}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={ruralNotesDraft}
+                    onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    placeholder="Nota / referencia opcional..."
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewRuralPinCoords(null);
+                        setRuralLabelDraft('');
+                        setRuralNotesDraft('');
+                      }}
+                      className="w-1/3 py-2 rounded-lg border border-slate-300 text-slate-700 font-bold text-xs cursor-pointer hover:bg-slate-50"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      className="w-2/3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs cursor-pointer"
+                    >
+                      Guardar Casa
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+          {isMapFullscreen &&
+            mode === 'manage_rural_houses' &&
+            selectedRuralHouse &&
+            !newRuralPinCoords && (
+              <div className="absolute bottom-14 left-2 right-2 sm:left-auto sm:right-3 sm:w-96 z-[1002] max-h-[60dvh] overflow-y-auto bg-white rounded-2xl shadow-2xl border-2 border-blue-500 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black uppercase text-blue-900">
+                    Editar {selectedRuralHouse.shortCode || 'Casa Rural'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedRuralHouseId(null);
+                      setRuralLabelDraft('');
+                      setRuralNotesDraft('');
+                    }}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    aria-label="Cerrar edición"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-lg font-medium">
+                  Arrastra el pin seleccionado en el mapa para ajustar su ubicación.
+                </p>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleSaveEditedRuralHouse(true);
+                  }}
+                  className="space-y-2"
+                >
+                  <input
+                    type="text"
+                    value={ruralLabelDraft}
+                    onChange={(e) => setRuralLabelDraft(e.target.value)}
+                    placeholder="Nombre o referencia de la casa..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold"
+                  />
+                  <input
+                    type="text"
+                    value={ruralNotesDraft}
+                    onChange={(e) => setRuralNotesDraft(e.target.value)}
+                    placeholder="Nota / referencia opcional..."
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
+                  />
+                  <div className="flex gap-1.5">
+                    <button
+                      type="submit"
+                      className="flex-1 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-black text-xs cursor-pointer"
+                    >
+                      Guardar cambios
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        mapRef.current?.setView(
+                          [selectedRuralHouse.lat, selectedRuralHouse.lng],
+                          17
+                        )
+                      }
+                      title="Acercar en mapa"
+                      className="px-2.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs cursor-pointer"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                    </button>
+                    {onDeleteHousePoint && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDeleteRuralHouse(selectedRuralHouse)
+                        }
+                        title="Eliminar casa"
+                        className="px-2.5 py-2 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold text-xs cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </form>
+              </div>
+            )}
+
+          {isMapFullscreen && showInspectorForm && isFullscreenDetailsOpen && (
+            <div
+              className={`absolute bottom-14 left-2 right-2 sm:left-auto sm:right-3 sm:w-96 z-[1002] max-h-[60dvh] overflow-y-auto bg-white rounded-2xl shadow-2xl border-2 p-3.5 space-y-2.5 ${
+                isDrawingNew ? 'border-emerald-500' : 'border-amber-400'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-black uppercase text-blue-900 truncate">
+                    {mode === 'draw_block'
+                      ? 'Nueva Manzana'
+                      : mode === 'edit_block'
+                      ? 'Datos de la Manzana'
+                      : mode === 'draw_territory'
+                      ? 'Nuevo Territorio'
+                      : 'Datos del Territorio'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-700 font-black text-[10px] shrink-0">
+                    {draftPolygon.length} pts
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreenDetailsOpen(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  aria-label="Cerrar panel de datos"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveCurrentChanges} className="space-y-2.5">
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      {isEditingBlock ? 'Código' : 'N° Terr.'}
+                    </label>
+                    <input
+                      type="text"
+                      value={draftCodeOrNumber}
+                      onChange={(e) => handleCodeOrNumberChange(e.target.value)}
+                      placeholder={isEditingBlock ? '1A' : '1'}
+                      className="w-full px-2 py-1.5 rounded-lg border border-slate-300 font-black text-xs text-center"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      Nombre Completo:
+                    </label>
+                    <input
+                      type="text"
+                      value={draftName}
+                      onChange={(e) => {
+                        setDraftName(e.target.value);
+                        setIsDirty(true);
+                      }}
+                      placeholder={
+                        isEditingBlock ? 'Manzana 1A' : 'Territorio 1'
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-bold text-xs"
+                    />
+                  </div>
+                </div>
+
+                {duplicateTerritoryMatch && (
+                  <div className="p-2 rounded-lg bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-950">
+                    ⚠️ Ya existe otro territorio con el número{' '}
+                    {duplicateTerritoryMatch.number} (
+                    {duplicateTerritoryMatch.name}).
+                  </div>
+                )}
+
+                {duplicateBlockMatch && (
+                  <div className="p-2 rounded-lg bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-950">
+                    ⚠️ Ya existe otra manzana con el código "
+                    {duplicateBlockMatch.code}" en este territorio.
+                  </div>
+                )}
+
+                {!isEditingBlock ? (
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      Tipo de Territorio:
+                    </label>
+                    <select
+                      value={draftTerritoryType}
+                      onChange={(e) => {
+                        setDraftTerritoryType(e.target.value as TerritoryType);
+                        setIsDirty(true);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold bg-white"
+                    >
+                      <option value="urbano">Urbano (Por Manzanas)</option>
+                      <option value="rural">Rural (Casas individuales)</option>
+                      <option value="mixto">Mixto</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <label className="block text-[10px] font-bold text-slate-500">
+                      Pertenece al Territorio:
+                    </label>
+                    <select
+                      value={draftParentTerritoryId}
+                      onChange={(e) => {
+                        setDraftParentTerritoryId(e.target.value);
+                        setIsDirty(true);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold bg-white"
+                    >
+                      {sortedTerritories.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          #{t.number} — {t.name}
+                        </option>
+                      ))}
+                    </select>
+                    {suggestedCodeForMovedParent && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isDefaultBlockName(draftName, draftCodeOrNumber)) {
+                            setDraftName(`Manzana ${suggestedCodeForMovedParent}`);
+                          }
+                          setDraftCodeOrNumber(suggestedCodeForMovedParent);
+                          setIsDirty(true);
+                        }}
+                        className="w-full py-1 px-2 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-900 font-bold text-[10px] cursor-pointer text-left"
+                      >
+                        ✨ Sugerir código →{' '}
+                        <strong>{suggestedCodeForMovedParent}</strong>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                    Descripción / Referencia (Opcional):
+                  </label>
+                  <input
+                    type="text"
+                    value={draftDescription}
+                    onChange={(e) => {
+                      setDraftDescription(e.target.value);
+                      setIsDirty(true);
+                    }}
+                    placeholder={
+                      isEditingBlock
+                        ? 'Ej. Entre calles Rivadavia y Mitre'
+                        : 'Ej. Zona Centro — Manzanas 1A a 1D'
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-medium"
+                  />
+                </div>
+
+                {isDrawingNew ? (
+                  <div className="space-y-1.5 pt-0.5">
+                    <button
+                      type="submit"
+                      disabled={draftPolygon.length < 3}
+                      className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white font-black text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {mode === 'draw_territory'
+                        ? 'Guardar Territorio'
+                        : 'Guardar Manzana'}
+                    </button>
+                    {mode === 'draw_block' && (
+                      <button
+                        type="button"
+                        disabled={draftPolygon.length < 3}
+                        onClick={handleSaveBlockAndDrawAnother}
+                        className="w-full py-1.5 px-3 bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white font-extrabold text-[11px] rounded-xl flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Guardar y dibujar otra manzana
+                      </button>
+                    )}
+                    {mode === 'draw_territory' && (
+                      <button
+                        type="button"
+                        disabled={draftPolygon.length < 3}
+                        onClick={handleSaveTerritoryAndDrawBlocks}
+                        className="w-full py-1.5 px-3 bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white font-extrabold text-[11px] rounded-xl flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {draftTerritoryType === 'rural'
+                          ? 'Guardar y marcar Casas Rurales'
+                          : 'Guardar y dibujar manzanas'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleCancelDrawing}
+                      className="w-full py-1.5 px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                      Cancelar
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 pt-0.5">
+                    <button
+                      type="submit"
+                      className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Guardar Cambios
+                    </button>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleDiscardChanges}
+                        disabled={!isDirty}
+                        className="flex-1 py-1.5 px-2 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-40 border border-slate-300 text-slate-700 font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Descartar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (mode === 'edit_territory' && selectedTerritory) {
+                            handleDeleteTerritory(selectedTerritory);
+                          } else if (mode === 'edit_block' && selectedBlock) {
+                            handleDeleteBlock(selectedBlock);
+                          }
+                        }}
+                        className="py-1.5 px-2.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Eliminar
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
+            </div>
+          )}
+
+          {/* Lista desplegable opcional en pantalla completa */}
+          {isMapFullscreen && isFullscreenListOpen && selectedTerritory && (() => {
+            const isMixed =
+              selectedTerritory.type === 'mixto' && Boolean(onAddHousePoint);
+            const activeTab: 'blocks' | 'rural' = isMixed
+              ? fullscreenListTab
+              : mode === 'manage_rural_houses' ||
+                selectedTerritory.type === 'rural'
+              ? 'rural'
+              : 'blocks';
+            return (
+              <div className="absolute bottom-14 left-2 right-2 sm:right-auto sm:left-3 sm:w-80 z-[1002] bg-white rounded-2xl shadow-2xl border-2 border-slate-300 p-3 max-h-[55dvh] flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black uppercase text-slate-800 truncate">
+                    {activeTab === 'rural'
+                      ? `Casas Rurales (${ruralHousesOfSelectedTerritory.length})`
+                      : `Manzanas (${blocksOfSelectedTerritory.length})`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsFullscreenListOpen(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    aria-label="Cerrar lista"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {isMixed && (
+                  <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setFullscreenListTab('blocks')}
+                      className={`py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        activeTab === 'blocks'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Manzanas ({blocksOfSelectedTerritory.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFullscreenListTab('rural')}
+                      className={`py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                        activeTab === 'rural'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Casas ({ruralHousesOfSelectedTerritory.length})
+                    </button>
+                  </div>
+                )}
+
+                {activeTab === 'blocks' ? (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFullscreenListOpen(false);
+                          startDrawBlock(selectedTerritory);
+                        }}
+                        className="flex-1 py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <PenTool className="w-3 h-3" />
+                        + Dibujar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFullscreenListOpen(false);
+                          startDrawBlock(selectedTerritory, undefined, undefined, {
+                            useQuickBox: true,
+                          });
+                        }}
+                        className="py-1.5 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Square className="w-3 h-3" />
+                        + Caja
+                      </button>
+                    </div>
+                    {blocksOfSelectedTerritory.length === 0 ? (
+                      <div className="text-xs text-slate-500 text-center py-4">
+                        Este territorio aún no tiene manzanas.
+                      </div>
+                    ) : (
+                      <div className="space-y-1 overflow-y-auto pr-0.5 flex-1">
+                        {blocksOfSelectedTerritory.map((b) => {
+                          const isActive =
+                            mode === 'edit_block' && b.id === selectedBlockId;
+                          const statusDot =
+                            b.status === 'completada'
+                              ? 'bg-emerald-500'
+                              : b.status === 'en_progreso'
+                              ? 'bg-amber-500'
+                              : 'bg-blue-500';
+                          return (
+                            <div
+                              key={b.id}
+                              className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-xl border text-xs ${
+                                isActive
+                                  ? 'bg-amber-50 border-amber-400'
+                                  : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!isActive && !confirmLeaveDirtyIfNeeded()) {
+                                    return;
+                                  }
+                                  clearPreviewGraphics();
+                                  setIsPlacingPoints(false);
+                                  setMode('edit_block');
+                                  setSelectedBlockId(b.id);
+                                  setIsFullscreenListOpen(false);
+                                  setIsFullscreenDetailsOpen(true);
+                                  if (mapRef.current && b.polygon.length >= 2) {
+                                    mapRef.current.fitBounds(
+                                      L.latLngBounds(b.polygon),
+                                      { padding: [42, 42], maxZoom: 18 }
+                                    );
+                                  }
+                                }}
+                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${statusDot}`}
+                                />
+                                <span className="font-black text-slate-900 shrink-0">
+                                  {b.code}
+                                </span>
+                                <span className="text-slate-600 truncate">
+                                  {b.name}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteBlock(b)}
+                                title={`Eliminar manzana ${b.code}`}
+                                className="p-1 rounded-md hover:bg-red-100 text-red-600 cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {mode !== 'manage_rural_houses' && onAddHousePoint && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFullscreenListOpen(false);
+                          startManageRuralHouses(selectedTerritory);
+                        }}
+                        className="py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-[11px] inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Marcar en mapa
+                      </button>
+                    )}
+                    {ruralHousesOfSelectedTerritory.length === 0 ? (
+                      <div className="text-xs text-slate-500 text-center py-4">
+                        Aún no hay casas marcadas.
+                      </div>
+                    ) : (
+                      <div className="space-y-1 overflow-y-auto pr-0.5 flex-1">
+                        {ruralHousesOfSelectedTerritory.map((hp, idx) => {
+                          const isSel = hp.id === selectedRuralHouseId;
+                          const dotCls =
+                            hp.status === 'atendido'
+                              ? 'bg-emerald-500'
+                              : hp.status === 'no_en_casa'
+                              ? 'bg-amber-500'
+                              : 'bg-blue-600';
+                          return (
+                            <div
+                              key={hp.id}
+                              className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-xl border text-xs ${
+                                isSel
+                                  ? 'bg-amber-50 border-amber-400'
+                                  : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (
+                                    mode !== 'manage_rural_houses' &&
+                                    !confirmLeaveDirtyIfNeeded()
+                                  ) {
+                                    return;
+                                  }
+                                  clearPreviewGraphics();
+                                  setIsPlacingPoints(false);
+                                  setIsFullscreenListOpen(false);
+                                  setIsFullscreenDetailsOpen(false);
+                                  setMode('manage_rural_houses');
+                                  setNewRuralPinCoords(null);
+                                  setSelectedRuralHouseId(hp.id);
+                                  setRuralLabelDraft(hp.label);
+                                  setRuralNotesDraft(hp.notes || '');
+                                  mapRef.current?.setView(
+                                    [hp.lat, hp.lng],
+                                    17
+                                  );
+                                }}
+                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`}
+                                />
+                                <span className="font-black text-slate-900 shrink-0">
+                                  #{hp.shortCode || hp.seqNumber || idx + 1}
+                                </span>
+                                <span className="text-slate-700 truncate font-semibold">
+                                  {hp.label}
+                                </span>
+                              </button>
+                              {onDeleteHousePoint && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRuralHouse(hp)}
+                                  title="Eliminar casa"
+                                  className="p-1 rounded-md hover:bg-red-100 text-red-600 cursor-pointer shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Barra inferior combinada: navegación rápida + estado */}
           <div className="absolute bottom-3 left-3 right-3 z-[1000] flex flex-wrap items-end justify-between gap-2 pointer-events-none">
@@ -3583,6 +4512,41 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
                 <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
                 <span>Ver todos</span>
               </button>
+              {isMapFullscreen && selectedTerritory && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsFullscreenListOpen((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setIsFullscreenDetailsOpen(false);
+                        setFullscreenListTab(
+                          mode === 'manage_rural_houses' ||
+                            selectedTerritory.type === 'rural'
+                            ? 'rural'
+                            : 'blocks'
+                        );
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold shadow-lg border inline-flex items-center gap-1 cursor-pointer ${
+                    isFullscreenListOpen
+                      ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-white'
+                      : 'bg-slate-900/90 hover:bg-slate-950 text-white border-white/15'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                  <span>
+                    Lista (
+                    {mode === 'manage_rural_houses' ||
+                    selectedTerritory.type === 'rural'
+                      ? ruralHousesOfSelectedTerritory.length
+                      : blocksOfSelectedTerritory.length}
+                    )
+                  </span>
+                </button>
+              )}
               {isMapFullscreen && (
                 <button
                   type="button"
@@ -3628,21 +4592,46 @@ export const MapEditorView: React.FC<MapEditorViewProps> = ({
               </button>
             </div>
 
-            <div className="pointer-events-auto bg-slate-900/90 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-lg border border-white/15 max-w-full">
-              <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="truncate">
-                {modeBadge.label}:{' '}
-                {mode === 'manage_rural_houses'
-                  ? `${selectedTerritory?.name || 'Territorio'} (${
-                      ruralHousesOfSelectedTerritory.length
-                    } casas)`
-                  : isEditingBlock
-                  ? draftCodeOrNumber
-                    ? `Manzana ${draftCodeOrNumber}`
-                    : 'Sin código'
-                  : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
-              </span>
-            </div>
+            {isMapFullscreen && showInspectorForm ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsFullscreenDetailsOpen((prev) => {
+                    const next = !prev;
+                    if (next) setIsFullscreenListOpen(false);
+                    return next;
+                  });
+                }}
+                title="Abrir o cerrar datos y notas"
+                className="pointer-events-auto bg-slate-900/90 hover:bg-slate-950 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-lg border border-white/15 max-w-full cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {modeBadge.label}:{' '}
+                  {isEditingBlock
+                    ? draftCodeOrNumber
+                      ? `Manzana ${draftCodeOrNumber}`
+                      : 'Sin código'
+                    : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
+                </span>
+              </button>
+            ) : (
+              <div className="pointer-events-auto bg-slate-900/90 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-lg border border-white/15 max-w-full">
+                <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {modeBadge.label}:{' '}
+                  {mode === 'manage_rural_houses'
+                    ? `${selectedTerritory?.name || 'Territorio'} (${
+                        ruralHousesOfSelectedTerritory.length
+                      } casas)`
+                    : isEditingBlock
+                    ? draftCodeOrNumber
+                      ? `Manzana ${draftCodeOrNumber}`
+                      : 'Sin código'
+                    : `${draftName || 'Sin selección'} (${draftPolygon.length} pts)`}
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </div>
